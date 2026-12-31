@@ -79,15 +79,32 @@ def _parse_version(ver: str) -> tuple[int, ...]:
     return tuple(parts) if parts else (0, 0, 0)
 
 
+def _normalize_changelog(raw: Any) -> str:
+    if isinstance(raw, list):
+        lines = []
+        for item in raw:
+            text = str(item or "").strip()
+            if not text:
+                continue
+            lines.append(text if text.startswith(("•", "-", "*")) else f"• {text}")
+        return "\n".join(lines)
+    return str(raw or "").strip()
+
+
+def _parse_json_bytes(content: bytes) -> Any:
+    """Безопасно парсит JSON, даже если файл сохранён с меткой UTF-8 BOM."""
+    return json.loads(content.decode("utf-8-sig"))
+
+
 def get_local_version_info() -> dict[str, str]:
     path = APP_DIR / "version.json"
     if not path.exists():
         return {"version": "1.0.0", "changelog": ""}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = _parse_json_bytes(path.read_bytes())
         return {
             "version": str(data.get("version", "1.0.0")).strip(),
-            "changelog": str(data.get("changelog", "")).strip(),
+            "changelog": _normalize_changelog(data.get("changelog", "")),
         }
     except Exception:
         return {"version": "1.0.0", "changelog": ""}
@@ -114,6 +131,7 @@ def check_update() -> dict[str, Any]:
     """Проверяет version.json на GitHub и сравнивает с локальной версией."""
     local = get_local_version_info()
     local_ver = local["version"]
+    local_changelog = local["changelog"]
 
     if not _is_repo_configured():
         return {
@@ -121,8 +139,9 @@ def check_update() -> dict[str, Any]:
             "configured": False,
             "update_available": False,
             "local_version": local_ver,
+            "local_changelog": local_changelog,
             "remote_version": local_ver,
-            "changelog": "",
+            "changelog": local_changelog,
         }
 
     repo = GITHUB_REPO.strip()
@@ -130,12 +149,12 @@ def check_update() -> dict[str, Any]:
     remote_data = None
     last_err = ""
 
-    # 1. Через GitHub Contents API (без 5-минутной задержки кэша raw)
+    # 1. Через GitHub Contents API (без задержки кэша raw)
     api_url = f"https://api.github.com/repos/{repo}/contents/version.json?ref={branch}"
     try:
         r = requests.get(api_url, headers=_github_headers(raw_content=True), timeout=7)
         if r.status_code == 200:
-            remote_data = r.json()
+            remote_data = _parse_json_bytes(r.content)
         else:
             last_err = f"GitHub API HTTP {r.status_code}"
     except Exception as exc:
@@ -150,7 +169,7 @@ def check_update() -> dict[str, Any]:
         try:
             r = requests.get(raw_url, headers=_github_headers(), timeout=7)
             if r.status_code == 200:
-                remote_data = r.json()
+                remote_data = _parse_json_bytes(r.content)
             else:
                 last_err = f"GitHub Raw HTTP {r.status_code}"
         except Exception as exc:
@@ -162,11 +181,12 @@ def check_update() -> dict[str, Any]:
             "configured": True,
             "update_available": False,
             "local_version": local_ver,
+            "local_changelog": local_changelog,
             "error": f"Не удалось проверить обновления: {last_err}",
         }
 
     remote_ver = str(remote_data.get("version", local_ver)).strip()
-    changelog = str(remote_data.get("changelog", "")).strip()
+    changelog = _normalize_changelog(remote_data.get("changelog", ""))
     has_update = _parse_version(remote_ver) > _parse_version(local_ver)
 
     return {
@@ -174,6 +194,7 @@ def check_update() -> dict[str, Any]:
         "configured": True,
         "update_available": has_update,
         "local_version": local_ver,
+        "local_changelog": local_changelog,
         "remote_version": remote_ver,
         "changelog": changelog,
     }
@@ -253,6 +274,7 @@ def apply_update() -> dict[str, Any]:
         return {
             "ok": True,
             "version": new_info["version"],
+            "changelog": new_info["changelog"],
             "files_updated": count,
             "message": f"Обновлено до v{new_info['version']}! Перезапуск...",
         }
@@ -260,33 +282,104 @@ def apply_update() -> dict[str, Any]:
         return {"ok": False, "error": f"Ошибка обновления: {exc}"}
 
 
-def schedule_restart(window=None, delay: float = 0.6) -> None:
+def _build_restart_command() -> tuple[list[str], str, int]:
+    """Подбирает команду перезапуска для портативной сборки и режима разработки."""
+    main_script = APP_DIR / "main.py"
+    launcher_exe = APP_DIR.parent / "SkyblockLauncher.exe"
+    is_portable = APP_DIR.name.lower() == "app"
+
+    if is_portable and launcher_exe.exists():
+        # В портативной сборке перезапускаем через SkyblockLauncher.exe:
+        # он выставляет -s, PYTHONUTF8=1, PYTHONNOUSERSITE=1, снимает Zone.Identifier и пишет crash.log
+        return [str(launcher_exe)], str(launcher_exe.parent), 0
+
+    no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+    if is_portable:
+        runtime_py = APP_DIR.parent / "runtime" / "python.exe"
+        if runtime_py.exists():
+            return [str(runtime_py), "-s", str(main_script)], str(APP_DIR), no_window
+
+    return [sys.executable, str(main_script)], str(APP_DIR), no_window
+
+
+def _build_helper_code() -> str:
+    # sys.argv: ['-c', cwd, flags, log_path, cmd_0, cmd_1, ...]
+    return (
+        "import os, subprocess, sys, time, traceback\n"
+        "time.sleep(1.1)\n"
+        "cwd = sys.argv[1]\n"
+        "flags = int(sys.argv[2])\n"
+        "log_path = sys.argv[3]\n"
+        "cmd = sys.argv[4:]\n"
+        "env = os.environ.copy()\n"
+        "env.setdefault('PYTHONUTF8', '1')\n"
+        "if '-s' in cmd:\n"
+        "    env['PYTHONNOUSERSITE'] = '1'\n"
+        "try:\n"
+        "    subprocess.Popen(\n"
+        "        cmd,\n"
+        "        cwd=cwd,\n"
+        "        env=env,\n"
+        "        stdin=subprocess.DEVNULL,\n"
+        "        stdout=subprocess.DEVNULL,\n"
+        "        stderr=subprocess.DEVNULL,\n"
+        "        close_fds=True,\n"
+        "        creationflags=flags,\n"
+        "    )\n"
+        "except Exception:\n"
+        "    try:\n"
+        "        with open(log_path, 'w', encoding='utf-8') as f:\n"
+        "            f.write(traceback.format_exc())\n"
+        "    except Exception:\n"
+        "        pass\n"
+    )
+
+
+def schedule_restart(window=None, delay: float = 0.8) -> None:
     """Перезапускает лаунчер после небольшой паузы, чтобы UI успел получить ответ."""
 
     def _do_restart() -> None:
-        main_script = APP_DIR / "main.py"
-        # Запускаем мини-хелпер, который подождёт закрытия текущего WebView2 и откроет новый процесс
-        helper_code = (
-            "import subprocess, sys, time; "
-            "time.sleep(0.9); "
-            "subprocess.Popen(sys.argv[1:], cwd=sys.argv[2])"
-        )
-        creationflags = 0
+        restart_cmd, restart_cwd, child_flags = _build_restart_command()
+        restart_log = get_data_dir() / "restart.log"
+        helper_code = _build_helper_code()
+
+        helper_flags = 0
         if sys.platform == "win32":
-            creationflags = (
+            # Не смешиваем CREATE_NO_WINDOW и DETACHED_PROCESS — в Windows они конфликтуют
+            helper_flags = (
                 getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                | getattr(subprocess, "DETACHED_PROCESS", 0)
                 | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
             )
+
+        helper_cmd = [
+            sys.executable,
+            *(["-s"] if APP_DIR.name.lower() == "app" else []),
+            "-c",
+            helper_code,
+            restart_cwd,
+            str(child_flags),
+            str(restart_log),
+            *restart_cmd,
+        ]
+
         try:
             subprocess.Popen(
-                [sys.executable, "-c", helper_code, sys.executable, str(main_script), str(APP_DIR)],
-                cwd=str(APP_DIR),
-                creationflags=creationflags,
+                helper_cmd,
+                cwd=restart_cwd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=helper_flags,
                 close_fds=True,
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            try:
+                restart_log.write_text(
+                    f"Не удалось запустить helper перезапуска: {exc}\n",
+                    encoding="utf-8",
+                )
+            except Exception:
+                pass
 
         try:
             if window is not None:

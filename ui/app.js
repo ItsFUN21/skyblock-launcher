@@ -11,6 +11,14 @@ let isDeliveryBusy = false;
 let isQuestBusy = false;
 let isAutoSyncBusy = false;
 let isUpdatingApp = false;
+let appUpdateInfo = {
+  localVersion: "",
+  localChangelog: "",
+  remoteVersion: "",
+  remoteChangelog: "",
+  updateAvailable: false,
+  checked: false,
+};
 let pendingSellItem = null;
 let crateAnimTimer = null;
 let pendingCrateDrops = null;
@@ -812,6 +820,61 @@ function showAchievementTooltip(e, achievement) {
   moveMcTooltip(e);
 }
 
+function escapeHtml(text) {
+  return String(text ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function formatChangelogHtml(text) {
+  const safe = escapeHtml(text || "").trim();
+  return safe ? safe.replace(/\r?\n/g, "<br>") : "";
+}
+
+function showVersionTooltip(e) {
+  const tip = $("mcTooltip");
+  if (!tip) return;
+  const ver =
+    appUpdateInfo.localVersion ||
+    ($("appVersionText")?.textContent || "").replace(/^v/i, "").trim();
+  const changelog =
+    appUpdateInfo.localChangelog ||
+    (!appUpdateInfo.updateAvailable ? appUpdateInfo.remoteChangelog : "");
+  const descHtml = changelog
+    ? formatChangelogHtml(changelog)
+    : "Описание изменений для этой версии не указано.";
+  const statusLine =
+    appUpdateInfo.updateAvailable && appUpdateInfo.remoteVersion
+      ? `Доступна новая версия v${escapeHtml(appUpdateInfo.remoteVersion)} · Нажми, чтобы проверить`
+      : "Нажми, чтобы проверить обновления";
+
+  tip.innerHTML = `
+    <div class="mc-tooltip-title">Версия v${escapeHtml(ver || "—")}</div>
+    <div class="mc-tooltip-desc">${descHtml}</div>
+    <div class="mc-tooltip-sub${appUpdateInfo.updateAvailable ? "" : " ok"}">${statusLine}</div>
+  `;
+  tip.classList.add("show");
+  moveMcTooltip(e);
+}
+
+function showUpdateBtnTooltip(e) {
+  const tip = $("mcTooltip");
+  if (!tip || !appUpdateInfo.updateAvailable) return;
+  const descHtml = appUpdateInfo.remoteChangelog
+    ? formatChangelogHtml(appUpdateInfo.remoteChangelog)
+    : "Нажми, чтобы скачать и установить обновление.";
+  tip.innerHTML = `
+    <div class="mc-tooltip-title">Новое в v${escapeHtml(appUpdateInfo.remoteVersion)}</div>
+    <div class="mc-tooltip-desc">${descHtml}</div>
+    <div class="mc-tooltip-sub">Нажми, чтобы обновить и перезапустить</div>
+  `;
+  tip.classList.add("show");
+  moveMcTooltip(e);
+}
+
 function moveMcTooltip(e) {
   const tip = $("mcTooltip");
   if (!tip) return;
@@ -1404,26 +1467,51 @@ async function checkAppUpdate(showUpToDateToast = false) {
     const res = await window.pywebview.api.check_update();
     if (!res) return;
 
+    const localVer = res.local_version || appUpdateInfo.localVersion;
+    const remoteVer = res.remote_version || localVer;
+    const localChangelog =
+      res.local_changelog !== undefined ? String(res.local_changelog || "") : appUpdateInfo.localChangelog;
+    const remoteChangelog =
+      res.changelog !== undefined ? String(res.changelog || "") : "";
+    const hasUpdate = Boolean(res.ok && res.update_available);
+
+    appUpdateInfo = {
+      localVersion: localVer,
+      localChangelog: localChangelog || (!hasUpdate && res.ok ? remoteChangelog : ""),
+      remoteVersion: remoteVer,
+      remoteChangelog,
+      updateAvailable: hasUpdate,
+      checked: true,
+    };
+
     const verEl = $("appVersionText");
-    if (verEl && res.local_version) {
-      verEl.textContent = `v${res.local_version}`;
+    if (verEl && localVer) {
+      verEl.textContent = `v${localVer}`;
+      verEl.removeAttribute("title");
     }
 
     const btn = $("updateAppBtn");
-    if (btn && res.ok && res.update_available) {
-      btn.textContent = `Обновить до v${res.remote_version}`;
-      btn.title = res.changelog
-        ? `Что нового в v${res.remote_version}: ${res.changelog}`
-        : `Доступна версия v${res.remote_version}`;
+    if (btn && hasUpdate) {
+      btn.textContent = `Обновить до v${remoteVer}`;
+      btn.removeAttribute("title");
       btn.classList.remove("hidden");
+      if (showUpToDateToast) {
+        showToast(`Доступно обновление v${remoteVer}`);
+      }
     } else if (btn) {
       btn.classList.add("hidden");
-      if (showUpToDateToast && res.ok) {
-        showToast(`Установлена последняя версия v${res.local_version}`);
+      if (showUpToDateToast) {
+        if (res.ok) {
+          showToast(`Установлена последняя версия v${localVer}`);
+        } else if (res.error) {
+          showToast(res.error, true);
+        }
       }
     }
   } catch {
-    // не мешаем работе лаунчера при отсутствии сети
+    if (showUpToDateToast) {
+      showToast("Не удалось проверить обновления", true);
+    }
   }
 }
 
@@ -1431,6 +1519,7 @@ async function handleApplyUpdate() {
   if (isUpdatingApp) return;
   if (typeof window.pywebview?.api?.apply_update !== "function") return;
   isUpdatingApp = true;
+  hideMcTooltip();
 
   const btn = $("updateAppBtn");
   const prevText = btn ? btn.textContent : "";
@@ -1472,7 +1561,20 @@ function bindEvents() {
   $("chooseDirBtn")?.addEventListener("click", handleChooseGameDir);
   $("launchBtn")?.addEventListener("click", handleLaunchGame);
   $("addFriendBtn")?.addEventListener("click", handleAddFriend);
-  $("updateAppBtn")?.addEventListener("click", handleApplyUpdate);
+  const updateBtn = $("updateAppBtn");
+  if (updateBtn) {
+    updateBtn.addEventListener("click", handleApplyUpdate);
+    updateBtn.addEventListener("mouseenter", showUpdateBtnTooltip);
+    updateBtn.addEventListener("mousemove", moveMcTooltip);
+    updateBtn.addEventListener("mouseleave", hideMcTooltip);
+  }
+  const appVerEl = $("appVersionText");
+  if (appVerEl) {
+    appVerEl.addEventListener("mouseenter", showVersionTooltip);
+    appVerEl.addEventListener("mousemove", moveMcTooltip);
+    appVerEl.addEventListener("mouseleave", hideMcTooltip);
+    appVerEl.addEventListener("click", () => checkAppUpdate(true));
+  }
 
   // Авторизация
   $("logoutBtn")?.addEventListener("click", handleLogout);

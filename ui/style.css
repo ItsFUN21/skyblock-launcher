@@ -1556,3 +1556,12 @@ input:focus, select:focus {
   margin-bottom: 6px;
   user-select: none;
 }
+
+.app-version {
+  cursor: pointer;
+  transition: color 0.15s ease;
+}
+
+.app-version:hover {
+  color: #e5e7eb;
+}
