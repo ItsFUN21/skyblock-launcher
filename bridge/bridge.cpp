@@ -483,6 +483,7 @@ static DWORD WINAPI BridgeInitThread(LPVOID) {
         bool ok2 = PatchVtableSlot(RVA_VTABLE_MAINMENU,    VTABLE_SLOT_TICK, (void*)&Hook_MainMenu_Tick,   (void**)&g_origMainMenuTick);
         bool ok3 = PatchVtableSlot(RVA_VTABLE_LOADORJOIN,  VTABLE_SLOT_TICK, (void*)&Hook_LoadOrJoin_Tick, (void**)&g_origLoadOrJoinTick);
         bool ok4 = PatchVtableSlot(RVA_VTABLE_LOADMENU,    VTABLE_SLOT_TICK, (void*)&Hook_LoadMenu_Tick,   (void**)&g_origLoadMenuTick);
+        bool spawnOk = PatchSpawnCall();
         snprintf(logBuf, sizeof(logBuf),
                  "[SkyblockBridge] SurvivalPatch=%d Hooks: Intro=%d SaveMsg=%d Main=%d LoadOrJoin=%d Load=%d",
                  survOk, ok0, ok1, ok2, ok3, ok4);
@@ -498,4 +499,83 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
         CreateThread(nullptr, 0, BridgeInitThread, nullptr, 0, nullptr);
     }
     return TRUE;
+}
+
+// --- Фикс спавна на Skyblock (принудительный спавн 2.5, 65.0, 2.5 если упал ниже острова) ---
+constexpr uintptr_t RVA_PLACE_NEW_PLAYER_CALL_VAL = 0x29c9b0 + 0x259; // e8 42 1b 00 00 -> 0x29e750
+constexpr uintptr_t RVA_VALIDATE_SPAWN_POS        = 0x29e750;
+
+using FnValidateSpawnPos = void(__fastcall*)(void* playerList, void* playerSharedPtr);
+static FnValidateSpawnPos g_origValidateSpawnPos = nullptr;
+
+static void __fastcall Hook_ValidatePlayerSpawnPosition(void* playerList, void* playerSharedPtr) {
+    if (g_origValidateSpawnPos) {
+        g_origValidateSpawnPos(playerList, playerSharedPtr);
+    }
+    if (!playerSharedPtr) return;
+    uint8_t* player = *reinterpret_cast<uint8_t**>(playerSharedPtr);
+    if (!player) return;
+
+    int dim = *reinterpret_cast<int*>(player + 0x184);
+    double* px = reinterpret_cast<double*>(player + 0x78);
+    double* py = reinterpret_cast<double*>(player + 0x80);
+    double* pz = reinterpret_cast<double*>(player + 0x88);
+
+    // В обычном мире (dim == 0), если игрок заспавнился ниже Y=60 — возвращаем на спавн острова
+    if (dim == 0 && *py < 60.0) {
+        char buf[160];
+        snprintf(buf, sizeof(buf),
+                 "[SkyblockBridge] Spawn fix: (%.2f, %.2f, %.2f) -> (2.50, 65.00, 2.50)",
+                 *px, *py, *pz);
+        WriteLog(buf);
+        *px = 2.5;
+        *py = 65.0;
+        *pz = 2.5;
+    }
+}
+
+static bool PatchSpawnCall() {
+    uint8_t* callSite = reinterpret_cast<uint8_t*>(g_base + RVA_PLACE_NEW_PLAYER_CALL_VAL);
+    // Проверяем, что это именно `call 0x29e750` (e8 42 1b 00 00)
+    const uint8_t expected[5] = { 0xE8, 0x42, 0x1B, 0x00, 0x00 };
+    if (std::memcmp(callSite, expected, sizeof(expected)) != 0) {
+        return false;
+    }
+
+    g_origValidateSpawnPos = reinterpret_cast<FnValidateSpawnPos>(g_base + RVA_VALIDATE_SPAWN_POS);
+
+    // Так как DLL может грузиться дальше ±2 ГБ от exe, используем 12-байтный трамплин
+    // (mov rax, addr; jmp rax) рядом или в самом начале cave.
+    // Проще всего выделить память в пределах ±2 ГБ от g_base:
+    uintptr_t target = reinterpret_cast<uintptr_t>(&Hook_ValidatePlayerSpawnPosition);
+    uint8_t* stub = nullptr;
+    uintptr_t searchStart = (g_base > 0x40000000ULL) ? (g_base - 0x40000000ULL) : 0x10000ULL;
+    for (uintptr_t addr = searchStart; addr < g_base + 0x40000000ULL; addr += 0x10000ULL) {
+        stub = reinterpret_cast<uint8_t*>(
+            VirtualAlloc(reinterpret_cast<void*>(addr), 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+        if (stub) break;
+    }
+    if (!stub) return false;
+
+    // mov rax, Hook_ValidatePlayerSpawnPosition; jmp rax
+    stub[0] = 0x48; stub[1] = 0xB8;
+    std::memcpy(stub + 2, &target, 8);
+    stub[10] = 0xFF; stub[11] = 0xE0;
+
+    intptr_t rel = reinterpret_cast<intptr_t>(stub) - static_cast<intptr_t>(reinterpret_cast<uintptr_t>(callSite) + 5);
+    if (rel < INT32_MIN || rel > INT32_MAX) {
+        VirtualFree(stub, 0, MEM_RELEASE);
+        return false;
+    }
+
+    DWORD oldProt = 0;
+    if (!VirtualProtect(callSite, 5, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        VirtualFree(stub, 0, MEM_RELEASE);
+        return false;
+    }
+    int32_t rel32 = static_cast<int32_t>(rel);
+    std::memcpy(callSite + 1, &rel32, 4);
+    FlushInstructionCache(GetCurrentProcess(), callSite, 5);
+    VirtualProtect(callSite, 5, oldProt, &oldProt);
+    return true;
 }
