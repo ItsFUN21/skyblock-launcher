@@ -954,6 +954,48 @@ class LauncherAPI:
         except Exception:
             return False
 
+    @staticmethod
+    def _parse_join_target(raw: str, default_port: int = 25565):
+        text = (raw or "").strip()
+        if not text:
+            return None, None, "Укажи IP друга"
+        host = text
+        port = default_port
+        if ":" in text:
+            parts = text.rsplit(":", 1)
+            host = parts[0].strip()
+            port_str = parts[1].strip()
+            if not port_str.isdigit():
+                return None, None, "Порт должен быть числом (например, 26.1.2.3:25565)"
+            port = int(port_str)
+            if not (1 <= port <= 65535):
+                return None, None, "Порт должен быть в диапазоне 1–65535"
+        if not host or any(ch.isspace() for ch in host):
+            return None, None, "Некорректный IP адрес"
+        return host, port, None
+
+    def _spawn_game(self, exe_path: Path, username: str, env_overrides: dict, extra_args=None) -> dict:
+        env = os.environ.copy()
+        for key in (
+            "SKYBLOCK_AUTOLOAD",
+            "SKYBLOCK_AUTOJOIN",
+            "SKYBLOCK_AUTOJOIN_PORT",
+            "SKYBLOCK_AUTOJOIN_NAME",
+            "SKYBLOCK_AUTOEXIT",
+        ):
+            env.pop(key, None)
+        env.update(env_overrides)
+
+        cmd = [str(exe_path), "-name", username, "-fullscreen"]
+        if extra_args:
+            cmd.extend(extra_args)
+
+        try:
+            subprocess.Popen(cmd, cwd=str(exe_path.parent), env=env)
+            return {"ok": True, "message": f"Запуск Minecraft как {username}..."}
+        except Exception as exc:
+            return {"ok": False, "error": f"Ошибка запуска: {exc}"}
+
     def launch_game(self) -> dict:
         if not (self.config.get("auth_token") or "").strip():
             return {"ok": False, "error": "Сначала войди в аккаунт"}
@@ -965,8 +1007,6 @@ class LauncherAPI:
         self.ensure_skyblock_world()
         self._ensure_lava_spawn_patch(exe_path)
         self._ensure_bridge_dll(exe_path)
-        self.ensure_skyblock_world()
-        self._ensure_lava_spawn_patch(exe_path)
 
         selected_skin = (self.config.get("selected_skin") or "").strip()
         if selected_skin:
@@ -975,26 +1015,64 @@ class LauncherAPI:
                 self._apply_skin_to_game(skin_file)
 
         username = (self.config.get("username") or "Player").strip() or "Player"
-        cmd = [str(exe_path), "-name", username, "-fullscreen"]
+        return self._spawn_game(
+            exe_path,
+            username,
+            {
+                "SKYBLOCK_AUTOLOAD": SKYBLOCK_WORLD_FOLDER,
+                "SKYBLOCK_AUTOEXIT": "1",
+            },
+        )
 
-        env = os.environ.copy()
-        env["SKYBLOCK_AUTOLOAD"] = SKYBLOCK_WORLD_FOLDER
-        env["SKYBLOCK_AUTOEXIT"] = "1"
+    def join_friend(self, ip: str, name: str = "") -> dict:
+        if not (self.config.get("auth_token") or "").strip():
+            return {"ok": False, "error": "Сначала войди в аккаунт"}
+        host, port, err = self._parse_join_target(ip)
+        if err:
+            return {"ok": False, "error": err}
 
-        try:
-            subprocess.Popen(cmd, cwd=str(exe_path.parent), env=env)
-            return {"ok": True, "message": f"Запуск Minecraft как {username}..."}
-        except Exception as exc:
-            return {"ok": False, "error": f"Ошибка запуска: {exc}"}
+        game_dir_str = (self.config.get("game_dir") or "").strip()
+        exe_path = self._find_game_exe(game_dir_str)
+        if not exe_path:
+            return {"ok": False, "error": "Не найден Minecraft.Client.exe в выбранной папке"}
+
+        self._ensure_lava_spawn_patch(exe_path)
+        self._ensure_bridge_dll(exe_path)
+
+        selected_skin = (self.config.get("selected_skin") or "").strip()
+        if selected_skin:
+            skin_file = SKINS_DIR / Path(selected_skin).name
+            if skin_file.exists():
+                self._apply_skin_to_game(skin_file)
+
+        username = (self.config.get("username") or "Player").strip() or "Player"
+        friend_name = (name or "Friend").strip() or "Friend"
+        res = self._spawn_game(
+            exe_path,
+            username,
+            {
+                "SKYBLOCK_AUTOJOIN": host,
+                "SKYBLOCK_AUTOJOIN_PORT": str(port),
+                "SKYBLOCK_AUTOJOIN_NAME": friend_name,
+                "SKYBLOCK_AUTOEXIT": "1",
+            },
+            extra_args=["-ip", host, "-port", str(port)],
+        )
+        if res.get("ok"):
+            res["message"] = f"Подключение к {friend_name} ({host}:{port})..."
+        return res
 
     # --- Друзья и RadminVPN ---
     def add_friend(self, name: str, ip: str) -> dict:
         name = (name or "").strip()
-        ip = (ip or "").strip()
-        if not name or not ip:
-            return {"ok": False, "error": "Укажи имя и IP друга"}
+        host, port, err = self._parse_join_target(ip)
+        if not name:
+            return {"ok": False, "error": "Укажи имя друга"}
+        if err:
+            return {"ok": False, "error": err}
+        saved_ip = host if port == 25565 else f"{host}:{port}"
         friends = list(self.config.get("friends") or [])
-        friends.append({"name": name, "ip": ip})
+        friends.append({"name": name, "ip": saved_ip})
         self.config["friends"] = friends
         persist_config(self.config)
         return {"ok": True, "friends": friends, "message": f"Друг {name} добавлен"}

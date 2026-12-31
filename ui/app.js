@@ -747,10 +747,19 @@ function renderFriends(friends) {
         <div class="hint">${f.ip}</div>
       </div>
       <div class="actions">
+        <button class="btn" data-join="1" type="button">Подключиться</button>
         <button class="btn secondary" data-copy="1" type="button">Копировать IP</button>
         <button class="btn danger" data-remove="1" type="button">×</button>
       </div>
     `;
+    row.querySelector('[data-join="1"]').onclick = async () => {
+      const res = await window.pywebview.api.join_friend(f.ip, f.name);
+      if (res && res.ok) {
+        showToast(res.message);
+      } else {
+        showToast(res?.error || "Не удалось подключиться", true);
+      }
+    };
     row.querySelector('[data-copy="1"]').onclick = async () => {
       try {
         await navigator.clipboard.writeText(f.ip);
