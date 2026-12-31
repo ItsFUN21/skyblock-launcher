@@ -1,6 +1,5 @@
-# Скрипт сборки портативного пакета SkyblockLauncher для отправки друзьям.
+﻿# Скрипт сборки портативного пакета SkyblockLauncher для отправки друзьям.
 # Запускай из папки skyblock_launcher:  .\build_portable.ps1
-# (При желании добавь -GameDir "C:\MinecraftLegacyRelease" чтобы сразу скопировать чистую игру)
 
 param(
     [string]$PythonVersion = "3.11.9",
@@ -34,7 +33,7 @@ if (-not (Test-Path $PyZip)) {
 Write-Host "Распаковываем runtime..." -ForegroundColor Yellow
 Expand-Archive -Path $PyZip -DestinationPath $RuntimeDir -Force
 
-# Включаем import site в python311._pth (чтобы работал pip и site-packages)
+# Включаем import site и добавляем пути к site-packages и app в python311._pth
 $PthFile = Get-ChildItem -Path $RuntimeDir -Filter "python*._pth" | Select-Object -First 1
 if (-not $PthFile) {
     throw "Не найден файл python*._pth в $RuntimeDir"
@@ -44,9 +43,12 @@ $PthText = $PthText -replace "#import site", "import site"
 if ($PthText -notmatch "Lib\\site-packages") {
     $PthText = $PthText.TrimEnd() + "`r`nLib\site-packages`r`n"
 }
+if ($PthText -notmatch "\.\.\\app") {
+    $PthText = $PthText.TrimEnd() + "`r`n..\app`r`n"
+}
 Set-Content -Path $PthFile.FullName -Value $PthText -Encoding ASCII
 
-# 2. Устанавливаем pip, pywebview и requests прямо в runtime
+# 2. Устанавливаем pip и зависимости прямо в runtime
 $GetPip = Join-Path $env:TEMP "get-pip.py"
 if (-not (Test-Path $GetPip)) {
     Write-Host "Скачиваем get-pip.py..." -ForegroundColor Yellow
@@ -57,8 +59,8 @@ $PyExe = Join-Path $RuntimeDir "python.exe"
 Write-Host "Устанавливаем pip..." -ForegroundColor Yellow
 & $PyExe $GetPip --no-warn-script-location | Out-Null
 
-Write-Host "Устанавливаем pywebview и requests..." -ForegroundColor Yellow
-& $PyExe -m pip install --no-warn-script-location --upgrade pywebview requests
+Write-Host "Устанавливаем pywebview, requests, pillow и nbtlib..." -ForegroundColor Yellow
+& $PyExe -m pip install --no-warn-script-location --upgrade pywebview requests pillow nbtlib
 
 # 3. Копируем только нужные файлы лаунчера в app/ (без личного конфига, скинов и бэкапов)
 Write-Host "Копируем файлы лаунчера..." -ForegroundColor Yellow
