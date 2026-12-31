@@ -6,6 +6,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
+import os
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -25,6 +26,7 @@ SKINS_DIR = DATA_DIR / "skins"
 BACKUPS_DIR = DATA_DIR / "backups"
 TEMPLATE_DIR = BASE_DIR / "template"
 SKYBLOCK_WORLD_FOLDER = "SkyblockIsland"
+BRIDGE_DLL_SRC = BASE_DIR / "bridge" / "XINPUT9_1_0.dll"
 
 HTTP_TIMEOUT = (12, 20)  # (connect_timeout, read_timeout) в секундах
 
@@ -919,6 +921,20 @@ class LauncherAPI:
 
         return self.ensure_skyblock_world()
 
+    def _ensure_bridge_dll(self, exe_path: Path) -> bool:
+        """Копирует актуальную XINPUT9_1_0.dll в папку с Minecraft.Client.exe."""
+        if self._is_game_running() or not BRIDGE_DLL_SRC.exists():
+            return False
+        dst = exe_path.parent / "XINPUT9_1_0.dll"
+        try:
+            if dst.exists() and dst.stat().st_size == BRIDGE_DLL_SRC.stat().st_size:
+                if dst.read_bytes() == BRIDGE_DLL_SRC.read_bytes():
+                    return True
+            shutil.copy2(BRIDGE_DLL_SRC, dst)
+            return True
+        except Exception:
+            return False
+
     def _ensure_lava_spawn_patch(self, exe_path: Path) -> bool:
         """Отключает запрет на выливание лавы рядом со спавном (с бэкапом оригинала)."""
         if self._is_game_running():
@@ -948,6 +964,9 @@ class LauncherAPI:
 
         self.ensure_skyblock_world()
         self._ensure_lava_spawn_patch(exe_path)
+        self._ensure_bridge_dll(exe_path)
+        self.ensure_skyblock_world()
+        self._ensure_lava_spawn_patch(exe_path)
 
         selected_skin = (self.config.get("selected_skin") or "").strip()
         if selected_skin:
@@ -958,8 +977,12 @@ class LauncherAPI:
         username = (self.config.get("username") or "Player").strip() or "Player"
         cmd = [str(exe_path), "-name", username, "-fullscreen"]
 
+        env = os.environ.copy()
+        env["SKYBLOCK_AUTOLOAD"] = SKYBLOCK_WORLD_FOLDER
+        env["SKYBLOCK_AUTOEXIT"] = "1"
+
         try:
-            subprocess.Popen(cmd, cwd=str(exe_path.parent))
+            subprocess.Popen(cmd, cwd=str(exe_path.parent), env=env)
             return {"ok": True, "message": f"Запуск Minecraft как {username}..."}
         except Exception as exc:
             return {"ok": False, "error": f"Ошибка запуска: {exc}"}
