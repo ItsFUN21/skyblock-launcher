@@ -1,5 +1,6 @@
 ﻿# Скрипт сборки портативного пакета SkyblockLauncher для отправки друзьям.
-# Запускай из папки skyblock_launcher:  powershell -ExecutionPolicy Bypass -File .\build_portable.ps1
+# Запускай из папки skyblock_launcher:
+#   powershell -ExecutionPolicy Bypass -File .\build_portable.ps1
 
 param(
     [string]$PythonVersion = "3.11.9",
@@ -7,6 +8,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $Root = (Get-Location).Path
 $Target = Join-Path $Root $OutDir
@@ -48,6 +50,18 @@ if ($PthText -notmatch "\.\.\\app") {
 }
 Set-Content -Path $PthFile.FullName -Value $PthText -Encoding ASCII
 
+# Разрешаем .NET загружать DLL из скачанных архивов (защита от ошибки Python.Runtime.dll)
+$DotNetConfig = @'
+<?xml version="1.0" encoding="utf-8" ?>
+<configuration>
+  <runtime>
+    <loadFromRemoteSources enabled="true" />
+  </runtime>
+</configuration>
+'@
+Set-Content -Path (Join-Path $RuntimeDir "python.exe.config") -Value $DotNetConfig -Encoding UTF8
+Set-Content -Path (Join-Path $RuntimeDir "pythonw.exe.config") -Value $DotNetConfig -Encoding UTF8
+
 # 2. Устанавливаем pip и ВСЕ зависимости прямо в runtime (изолированно с -s)
 $GetPip = Join-Path $env:TEMP "get-pip.py"
 if (-not (Test-Path $GetPip)) {
@@ -68,7 +82,7 @@ if (Test-Path $ReqFile) {
     & $PyExe -s -m pip install --no-warn-script-location --upgrade pywebview requests pillow nbtlib certifi
 }
 
-# 3. Копируем только нужные файлы лаунчера в app/
+# 3. Копируем только нужные файлы лаунчера в app/ (без личного конфига, скинов и бэкапов)
 Write-Host "Копируем файлы лаунчера..." -ForegroundColor Yellow
 $CopyFiles = @("main.py", "world_editor.py", "radmin_helper.py", "updater.py", "version.json", "requirements.txt")
 foreach ($f in $CopyFiles) {
@@ -87,7 +101,7 @@ foreach ($d in @("ui", "template")) {
     }
 }
 
-# 4. Собираем SkyblockLauncher.exe с изоляцией (-s) и окном диагностики ошибок
+# 4. Собираем SkyblockLauncher.exe с авторазблокировкой DLL (Zone.Identifier), изоляцией (-s) и crash.log
 $CscPath = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 $LauncherExe = Join-Path $Target "SkyblockLauncher.exe"
 if (Test-Path $CscPath) {
@@ -97,23 +111,54 @@ if (Test-Path $CscPath) {
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 
 class Program {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool DeleteFile(string lpFileName);
+
+    static void UnblockTree(string dir) {
+        if (!Directory.Exists(dir)) return;
+        try {
+            foreach (string file in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories)) {
+                string ext = Path.GetExtension(file);
+                if (string.Equals(ext, ".dll", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(ext, ".pyd", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(ext, ".exe", StringComparison.OrdinalIgnoreCase)) {
+                    try {
+                        DeleteFile(file + ":Zone.Identifier");
+                    } catch {}
+                }
+            }
+        } catch {}
+    }
+
     [STAThread]
     static void Main() {
         string root = AppDomain.CurrentDomain.BaseDirectory;
-        string py = Path.Combine(root, "runtime", "python.exe");
+        string runtimeDir = Path.Combine(root, "runtime");
         string appDir = Path.Combine(root, "app");
+        string py = Path.Combine(runtimeDir, "python.exe");
         string script = Path.Combine(appDir, "main.py");
         string userData = Path.Combine(root, "userdata");
 
         if (!File.Exists(py) || !File.Exists(script)) {
-            MessageBox.Show("Не найдены runtime\\python.exe или app\\main.py", "Skyblock Launcher", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            MessageBox.Show(
+                "Не найдены runtime\\python.exe или app\\main.py",
+                "Skyblock Launcher",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Error
+            );
             return;
         }
+
+        // Снимаем метку Mark of the Web (Zone.Identifier) со всех DLL/PYD/EXE
+        UnblockTree(runtimeDir);
+        UnblockTree(appDir);
 
         ProcessStartInfo psi = new ProcessStartInfo {
             FileName = py,
@@ -160,7 +205,12 @@ class Program {
                 }
             }
         } catch (Exception ex) {
-            MessageBox.Show("Не удалось запустить процесс:\n" + ex.Message, "Skyblock Launcher", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            MessageBox.Show(
+                "Не удалось запустить процесс:\n" + ex.Message,
+                "Skyblock Launcher",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Error
+            );
         }
     }
 }
@@ -199,7 +249,6 @@ for p in py_files:
         elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
             imports.add(node.module.split(".")[0])
 
-# Обязательные внутренние модули pywebview и зависимостей на Windows
 extra_checks = [
     "webview", "clr", "clr_loader", "bottle", "proxy_tools",
     "requests", "urllib3", "certifi", "PIL", "nbtlib", "numpy",
