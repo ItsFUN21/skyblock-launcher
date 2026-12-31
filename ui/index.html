@@ -1,0 +1,483 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Skyblock Launcher (TU19)</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-logo">SB</div>
+        <div>
+          <div class="brand-title">Skyblock</div>
+          <div class="brand-sub">TU19 Launcher</div>
+        </div>
+      </div>
+
+      <nav class="nav">
+        <button class="nav-btn active" data-tab="game">Игра</button>
+        <button class="nav-btn" data-tab="market">Рынок и кейсы</button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button class="btn primary update-btn hidden" id="updateAppBtn" type="button">
+          Обновить
+        </button>
+        <div class="app-version" id="appVersionText">v1.0.0</div>
+        
+        <div class="status-pill" id="statusPill">Папка игры не выбрана</div>
+        <div class="status-pill" id="radminPill" title="Нажми, чтобы запустить RadminVPN">RadminVPN: проверка...</div>
+      </div>
+    </aside>
+
+    <main class="content">
+      <!-- Вкладка 1: Игра (скин, запуск, доставка, друзья, настройки) -->
+      <section class="tab active" id="tab-game">
+        <div class="page-head">
+          <div>
+            <h1>Игра</h1>
+            <p class="muted">Твой остров Skyblock, профиль и друзья по RadminVPN.</p>
+          </div>
+          <div class="head-actions">
+            <div class="coin-pill" title="Твой баланс">
+              <img class="coin-icon" id="gameCoinIcon" alt="" />
+              <strong id="gameBalance">—</strong>
+            </div>
+            <button class="btn secondary delivery-trigger" id="openQuestsModalBtn" type="button">
+              Квесты
+              <span class="badge-count hidden" id="questsReadyBadge">0</span>
+            </button>
+            <button class="btn secondary delivery-trigger" id="openDeliveryModalBtn" type="button">
+              Доставка
+              <span class="badge-count hidden" id="deliveryCountBadge">0</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="game-grid">
+          <!-- Карточка скина и запуска -->
+          <div class="card hero-card">
+            <div class="skin-panel">
+              <div class="skin-stage" id="skinPreview"></div>
+              <div class="skin-controls">
+                <label class="field-label" for="usernameInput">Никнейм</label>
+                <label class="field-label">Аккаунт</label>
+                <div class="account-box">
+                  <strong id="accountUsername">—</strong>
+                  <button class="btn secondary btn-sm" id="logoutBtn" type="button">Выйти</button>
+                </div>
+
+                <label class="field-label">Скин</label>
+                <div class="skin-current-row">
+                  <span class="hint" id="selectedSkinName">Стандартный</span>
+                  <button class="btn secondary" id="openSkinModalBtn" type="button">Выбрать скин</button>
+                </div>
+
+                <div class="hero-buttons">
+                  <button class="btn primary btn-play" id="launchBtn" type="button">Играть</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Карточка друзей -->
+          <div class="card friends-card">
+            <div class="card-head">
+              <h2>Друзья (RadminVPN)</h2>
+            </div>
+            <div class="friend-form">
+              <input type="text" id="friendNameInput" placeholder="Имя друга" />
+              <input type="text" id="friendIpInput" placeholder="IP (26.x.x.x)" />
+              <button class="btn secondary" id="addFriendBtn" type="button">Добавить</button>
+            </div>
+            <div class="friends-list" id="friendsList"></div>
+          </div>
+        </div>
+        <!-- Статистика и награды монетами -->
+        <div class="card stats-card">
+          <div class="card-head">
+            <div>
+              <h2>Заработано за статистику</h2>
+              <div class="hint">Монеты начисляются автоматически за прогресс на острове и сохраняются даже после сброса.</div>
+            </div>
+            <button class="btn primary" id="syncStatsBtn" type="button">Забрать награды</button>
+          </div>
+
+          <div class="stats-grid">
+            <div class="stat-tile">
+              <div class="stat-icon-wrap" id="statIconDays"></div>
+              <div class="stat-info">
+                <div class="stat-label">Сутки в мире</div>
+                <div class="stat-rate">30 монет / сутки</div>
+                <div class="stat-earned">
+                  <img class="coin-icon sm" alt="" />
+                  <span id="statEarnedDays">0</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="stat-tile">
+              <div class="stat-icon-wrap" id="statIconXp"></div>
+              <div class="stat-info">
+                <div class="stat-label">Опыт</div>
+                <div class="stat-rate">1 монета / 10 XP</div>
+                <div class="stat-earned">
+                  <img class="coin-icon sm" alt="" />
+                  <span id="statEarnedXp">0</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="stat-tile">
+              <div class="stat-icon-wrap" id="statIconBlocks"></div>
+              <div class="stat-info">
+                <div class="stat-label">Поставлено блоков</div>
+                <div class="stat-rate">1 монета / 500 блоков</div>
+                <div class="stat-earned">
+                  <img class="coin-icon sm" alt="" />
+                  <span id="statEarnedBlocks">0</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="stat-tile clickable" id="openAchievementsTile" title="Нажми, чтобы посмотреть все достижения">
+              <div class="stat-icon-wrap" id="statIconAchievements"></div>
+              <div class="stat-info">
+                <div class="stat-label">Достижения</div>
+                <div class="stat-rate">Открыто: <span id="statAchievementsProgress">0 / 0</span></div>
+                <div class="stat-earned">
+                  <img class="coin-icon sm" alt="" />
+                  <span id="statEarnedAchievements">0</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="stat-tile stat-tile-total">
+              <div class="stat-icon-wrap" id="statIconTotal"></div>
+              <div class="stat-info">
+                <div class="stat-label">Всего заработано</div>
+                <div class="stat-rate">За всё время</div>
+                <div class="stat-earned total">
+                  <img class="coin-icon sm" alt="" />
+                  <span id="statEarnedTotal">0</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Свёрнутые настройки и опасная зона -->
+        <details class="card advanced-box">
+          <summary>Настройки игры и сброс острова</summary>
+          <div class="advanced-body">
+            <div class="advanced-row">
+              <div>
+                <div class="field-label">Папка с Minecraft (TU19)</div>
+                <div class="hint" id="gameDirText">Папка игры не выбрана</div>
+              </div>
+              <button class="btn secondary" id="chooseDirBtn" type="button">Указать папку</button>
+            </div>
+
+            <div class="advanced-divider"></div>
+
+            <div class="advanced-row danger-row">
+              <div>
+                <div class="field-label danger-text">Пересоздать остров Skyblock</div>
+                <div class="hint">Текущий мир будет заменён чистым шаблоном (резервная копия сохранится в backups).</div>
+              </div>
+              <button class="btn danger" id="openResetModalBtn" type="button">Пересоздать остров</button>
+            </div>
+          </div>
+        </details>
+      </section>
+
+      <!-- Вкладка 2: Рынок и кейсы -->
+      <section class="tab" id="tab-market">
+        <div class="page-head">
+          <div>
+            <h1>Рынок и кейсы</h1>
+            <p class="muted">Открывай сундуки, покупай лоты и выставляй вещи прямо из своего инвентаря.</p>
+          </div>
+          <div class="head-actions">
+            <div class="coin-pill" title="Твой баланс">
+              <img class="coin-icon" id="marketCoinIcon" alt="" />
+              <strong id="marketBalance">—</strong>
+            </div>
+            <button class="btn secondary" id="refreshMarketBtn" type="button">Обновить</button>
+          </div>
+        </div>
+
+        <!-- Блок кейсов -->
+        <div class="crate-grid">
+          <div class="card crate-card crate-common">
+            <div class="crate-top">
+              <div class="crate-badge">
+                <img class="coin-icon sm" data-coin-icon="1" alt="" />
+                <span>100</span>
+              </div>
+              <div class="crate-preview" id="commonCratePreview"></div>
+            </div>
+            <h2>Обычный сундук</h2>
+            <p class="crate-subtitle">Выпадает один из трёх вариантов:</p>
+            <ul class="crate-desc">
+              <li><span class="chance-tag c-rare">85%</span> 1–3 обычных (10–48 шт.) + 1–2 редких (5–20 шт.)</li>
+              <li><span class="chance-tag c-epic">13%</span> только 1 эпический предмет</li>
+              <li><span class="chance-tag c-legendary">2%</span> только 1 легендарный предмет</li>
+            </ul>
+            <button class="btn primary" id="openCommonCrateBtn" type="button">Открыть сундук</button>
+          </div>
+
+          <div class="card crate-card crate-ender">
+            <div class="crate-top">
+              <div class="crate-badge ender">
+                <img class="coin-icon sm" data-coin-icon="1" alt="" />
+                <span>1000</span>
+              </div>
+              <div class="crate-preview" id="enderCratePreview"></div>
+            </div>
+            <h2>Эндер-сундук</h2>
+            <p class="crate-subtitle">Выпадает один из двух вариантов:</p>
+            <ul class="crate-desc">
+              <li><span class="chance-tag c-epic">82%</span> 3–5 обычных + 2–4 редких + 1 эпический (1–3 шт.)</li>
+              <li><span class="chance-tag c-legendary">18%</span> только 1 легендарный предмет</li>
+            </ul>
+            <button class="btn primary" id="openEnderCrateBtn" type="button">Открыть Эндер-сундук</button>
+          </div>
+        </div>
+
+        <!-- Блок активных лотов сеткой -->
+        <div class="card section-block">
+          <div class="card-head">
+            <h2>Товары на рынке</h2>
+          </div>
+          <div class="market-grid" id="marketListings"></div>
+        </div>
+
+        <!-- Блок инвентаря в стиле игры -->
+        <div class="card section-block">
+          <div class="card-head">
+            <div>
+              <h2>Мой инвентарь</h2>
+              <div class="hint" id="invHint">Нажми на любой предмет, чтобы выставить его на рынок (игра должна быть закрыта).</div>
+            </div>
+            <button class="btn secondary" id="refreshInvBtn" type="button">Обновить</button>
+          </div>
+
+          <div class="mc-inv-shell">
+            <div class="mc-inv-layout">
+              <div class="mc-armor-col" id="mcArmorGrid" title="Броня"></div>
+              <div class="mc-slots-col">
+                <div class="mc-grid-9" id="mcMainGrid"></div>
+                <div class="mc-hotbar-sep"></div>
+                <div class="mc-grid-9" id="mcHotbarGrid"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Всплывающая подсказка инвентаря -->
+  <div class="mc-tooltip" id="mcTooltip" aria-hidden="true"></div>
+
+  <!-- Модалка: Доставка -->
+  <div class="modal-backdrop" id="deliveryModal" aria-hidden="true">
+    <div class="modal-card modal-wide" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <h2>Доставка в мир</h2>
+        <button class="modal-close" id="deliveryModalClose" type="button" aria-label="Закрыть">×</button>
+      </div>
+      <p class="muted">Выбери отдельные предметы или забери всё сразу. Перед выдачей закрой Minecraft.</p>
+      <div class="delivery-progress hidden" id="deliveryProgressBar">
+        <span class="spinner"></span>
+        <span id="deliveryProgressText">Выдаём предметы в мир, подожди...</span>
+      </div>
+      <div class="delivery-list" id="deliveryList"></div>
+      <div class="modal-actions">
+        <button class="btn secondary" id="deliveryCloseBtn" type="button">Закрыть</button>
+        <button class="btn primary" id="deliveryClaimAllBtn" type="button">Забрать всё в мир</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Модалка: Выставить на рынок -->
+  <div class="modal-backdrop" id="sellModal" aria-hidden="true">
+    <div class="modal-card" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <h2>Выставить на рынок</h2>
+        <button class="modal-close" id="sellModalClose" type="button" aria-label="Закрыть">×</button>
+      </div>
+
+      <div class="sell-preview-row">
+        <div id="sellItemIcon"></div>
+        <div>
+          <strong id="sellItemName"></strong>
+          <div class="hint" id="sellItemMeta"></div>
+        </div>
+      </div>
+
+      <div class="modal-field">
+        <label for="sellCountInput">Количество</label>
+        <div class="modal-input-row">
+          <input type="number" id="sellCountInput" min="1" value="1" />
+          <button class="btn secondary" id="sellCountMaxBtn" type="button">Всё</button>
+        </div>
+      </div>
+
+      <div class="modal-field">
+        <label for="sellPriceInput">Цена за весь лот</label>
+        <div class="price-input-wrap">
+          <img class="coin-icon sm" data-coin-icon="1" alt="" />
+          <input type="number" id="sellPriceInput" min="1" value="10" />
+        </div>
+      </div>
+
+      <div class="modal-actions">
+        <button class="btn secondary" id="sellCancelBtn" type="button">Отмена</button>
+        <button class="btn primary" id="sellConfirmBtn" type="button">Выставить</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Модалка: Открытие кейса -->
+  <div class="modal-backdrop" id="crateModal" aria-hidden="true">
+    <div class="modal-card crate-modal-card" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <h2 id="crateModalTitle">Открываем сундук...</h2>
+        <button class="modal-close" id="crateModalClose" type="button" aria-label="Закрыть">×</button>
+      </div>
+
+      <div class="crate-stage" id="crateStage" title="Нажми, чтобы пропустить анимацию">
+        <div class="crate-burst" id="crateBurst"></div>
+        <div class="crate-model-wrap" id="crateModalModel"></div>
+      </div>
+
+      <div class="drop-grid" id="crateDropsList"></div>
+
+      <div class="modal-actions" id="crateModalActions">
+        <button class="btn secondary" id="crateKeepBtn" type="button">Оставить в доставке</button>
+        <button class="btn primary" id="crateClaimAllBtn" type="button">Забрать всё в мир</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Модалка: Подтверждение пересоздания острова -->
+  <div class="modal-backdrop" id="resetModal" aria-hidden="true">
+    <div class="modal-card" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <h2 class="danger-text">Пересоздать остров?</h2>
+        <button class="modal-close" id="resetModalClose" type="button" aria-label="Закрыть">×</button>
+      </div>
+      <p class="muted">
+        Весь прогресс на текущем острове Skyblock будет сброшен к стартовому шаблону (бэкап сохранится в папке <code>backups</code>).
+      </p>
+      <div class="modal-field">
+        <label for="resetConfirmInput">Чтобы подтвердить, введи слово <strong>СБРОС</strong></label>
+        <input type="text" id="resetConfirmInput" placeholder="СБРОС" autocomplete="off" />
+      </div>
+      <div class="modal-actions">
+        <button class="btn secondary" id="resetCancelBtn" type="button">Отмена</button>
+        <button class="btn danger" id="resetConfirmBtn" type="button" disabled>Сбросить остров</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Модалка: Выбор и загрузка скинов -->
+  <div class="modal-backdrop" id="skinModal" aria-hidden="true">
+    <div class="modal-card modal-wide" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <h2>Выбор скина</h2>
+        <button class="modal-close" id="skinModalClose" type="button" aria-label="Закрыть">×</button>
+      </div>
+
+      <div class="skin-modal-toolbar">
+        <p class="muted" style="margin:0;">Загрузи любой .png скин (64×32 или 64×64) — он сохранится в лаунчере.</p>
+        <button class="btn primary" id="uploadSkinBtn" type="button">Загрузить скин</button>
+      </div>
+
+      <div class="skins-grid" id="skinsGrid"></div>
+
+      <div class="modal-actions">
+        <button class="btn secondary" id="skinModalDoneBtn" type="button">Закрыть</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Экран входа / регистрации -->
+  <div class="modal-backdrop auth-overlay" id="authOverlay" aria-hidden="true">
+    <div class="modal-card auth-card" role="dialog" aria-modal="true">
+      <div class="auth-brand">
+        <div class="brand-logo">SB</div>
+        <div>
+          <h2>Skyblock Launcher</h2>
+          <div class="hint">Войди или создай аккаунт для сохранения монет и статистики</div>
+        </div>
+      </div>
+
+      <div class="auth-tabs">
+        <button class="auth-tab-btn active" data-auth-mode="login" type="button">Вход</button>
+        <button class="auth-tab-btn" data-auth-mode="register" type="button">Регистрация</button>
+      </div>
+
+      <form id="authForm">
+        <div class="modal-field">
+          <label for="authUsernameInput">Никнейм (латиница, цифры, _)</label>
+          <input type="text" id="authUsernameInput" maxlength="20" autocomplete="username" required />
+        </div>
+
+        <div class="modal-field">
+          <label for="authPasswordInput">Пароль</label>
+          <input type="password" id="authPasswordInput" minlength="4" maxlength="64" autocomplete="current-password" required />
+        </div>
+
+        <div class="modal-field hidden" id="authConfirmWrap">
+          <label for="authPasswordConfirmInput">Повтори пароль</label>
+          <input type="password" id="authPasswordConfirmInput" minlength="4" maxlength="64" autocomplete="new-password" />
+        </div>
+
+        <div class="auth-error hidden" id="authError"></div>
+
+        <div class="modal-actions">
+          <button class="btn primary btn-play" id="authSubmitBtn" type="submit">Войти</button>
+        </div>
+      </form>
+    </div>
+  </div>
+  <!-- Модалка: Квесты острова -->
+  <div class="modal-backdrop" id="questsModal" aria-hidden="true">
+    <div class="modal-card modal-wide" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <h2>Квесты острова</h2>
+        <button class="modal-close" id="questsModalClose" type="button" aria-label="Закрыть">×</button>
+      </div>
+      <p class="muted">Сдавай предметы прямо из инвентаря острова — после выполнения сразу появится новый квест. Перед сдачей закрой Minecraft.</p>
+      <div class="quests-list" id="questsList"></div>
+      <div class="modal-actions">
+        <button class="btn secondary" id="questsRefreshBtn" type="button">Обновить</button>
+        <button class="btn secondary" id="questsCloseBtn" type="button">Закрыть</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Модалка: Список достижений -->
+  <div class="modal-backdrop" id="achievementsModal" aria-hidden="true">
+    <div class="modal-card modal-wide" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <h2>Достижения острова</h2>
+        <button class="modal-close" id="achievementsModalClose" type="button" aria-label="Закрыть">×</button>
+      </div>
+      <p class="muted" id="achievementsModalSubtitle">Награда за каждое достижение начисляется один раз на аккаунт и сохраняется даже после сброса острова.</p>
+      <div class="achievements-list" id="achievementsList"></div>
+      <div class="modal-actions">
+        <button class="btn secondary" id="achievementsCloseBtn" type="button">Закрыть</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

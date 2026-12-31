@@ -1,0 +1,1244 @@
+import json
+import re
+import shutil
+import subprocess
+from pathlib import Path
+import updater
+
+import base64
+import threading
+from PIL import Image
+
+import requests
+import webview
+
+import world_editor
+
+
+BASE_DIR = Path(__file__).resolve().parent
+UI_DIR = BASE_DIR / "ui"
+DATA_DIR = updater.get_data_dir()
+CONFIG_PATH = DATA_DIR / "launcher_config.json"
+SKINS_DIR = DATA_DIR / "skins"
+BACKUPS_DIR = DATA_DIR / "backups"
+TEMPLATE_DIR = BASE_DIR / "template"
+SKYBLOCK_WORLD_FOLDER = "SkyblockIsland"
+
+
+DEFAULT_CONFIG = {
+    "game_dir": "",
+    "auth_token": "",
+    "selected_skin": "steve",
+    "market_url": "https://skyblock-market.btr-timka.workers.dev",
+    "market_api_key": "",
+    "radmin_path": r"C:\Program Files (x86)\Radmin VPN\RvRvpnGui.exe",
+    "friends": [],
+}
+
+
+def load_config() -> dict:
+    cfg = dict(DEFAULT_CONFIG)
+    if CONFIG_PATH.exists():
+        try:
+            saved = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            if isinstance(saved, dict):
+                cfg.update(saved)
+        except Exception:
+            pass
+    return cfg
+
+
+def persist_config(cfg: dict) -> None:
+    CONFIG_PATH.write_text(
+        json.dumps(cfg, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+class LauncherAPI:
+    def poll_world_sync(
+        self,
+        world_folder: str | None = None,
+        player_uid: str | None = None,
+        force: bool = False,
+    ) -> dict:
+        import time
+
+        token = (self.config.get("auth_token") or "").strip()
+        if not token:
+            return {"ok": False, "changed": False}
+        game_dir_str = (self.config.get("game_dir") or "").strip()
+        if not game_dir_str:
+            return {"ok": False, "changed": False}
+
+        game_dir = Path(game_dir_str)
+        target_world = (world_folder or SKYBLOCK_WORLD_FOLDER).strip() or SKYBLOCK_WORLD_FOLDER
+        save_path = game_dir / "Windows64" / "GameHDD" / target_world / "saveData.ms"
+        if not save_path.exists():
+            if force:
+                return {"ok": False, "changed": False, "error": "Сначала зайди в мир Skyblock один раз"}
+            return {"ok": True, "changed": False}
+
+        try:
+            st = save_path.stat()
+        except OSError:
+            return {"ok": True, "changed": False}
+
+        # Ждём 1.5 сек после сохранения, чтобы игра точно дописала saveData.ms
+        if not force and (time.time() - st.st_mtime) < 1.5:
+            return {"ok": True, "changed": False}
+
+        if not hasattr(self, "_last_synced_save_sig"):
+            self._last_synced_save_sig = {}
+
+        cache_key = (token, target_world)
+        sig = (st.st_mtime_ns, st.st_size)
+        if not force and self._last_synced_save_sig.get(cache_key) == sig:
+            return {"ok": True, "changed": False}
+
+        uid = player_uid
+        if not uid:
+            try:
+                worlds = world_editor.list_worlds(game_dir)
+                sb = next((w for w in worlds if w["folder"] == target_world), None)
+                if sb:
+                    uid = sb.get("default_player") or (sb["players"][0] if sb.get("players") else None)
+            except Exception:
+                pass
+
+        res = self.sync_stats(target_world, uid)
+        if res.get("ok"):
+            self._last_synced_save_sig[cache_key] = sig
+            res["changed"] = True
+            return res
+        return {"ok": False, "changed": False, "error": res.get("error", "")}
+
+    # --- Статистика и награды монетами ---
+    def get_stats(self) -> dict:
+        if not (self.config.get("auth_token") or "").strip():
+            return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+        try:
+            r = requests.get(
+                f"{self._market_base()}/stats/me",
+                headers=self._market_headers(),
+                timeout=8,
+            )
+            if r.status_code == 401:
+                return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+            data = r.json()
+            if not data.get("ok"):
+                return {"ok": False, "error": data.get("error", "Не удалось загрузить статистику")}
+            return {"ok": True, "stats": data["stats"]}
+        except Exception as exc:
+            return {"ok": False, "error": f"Ошибка сети: {exc}"}
+
+    def sync_stats(self, world_folder: str, player_uid: str | None = None) -> dict:
+        if not (self.config.get("auth_token") or "").strip():
+            return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+        game_dir_str = (self.config.get("game_dir") or "").strip()
+        if not game_dir_str:
+            return {"ok": False, "error": "Сначала выбери папку с игрой"}
+
+        target_world = (world_folder or SKYBLOCK_WORLD_FOLDER).strip() or SKYBLOCK_WORLD_FOLDER
+
+        try:
+            raw_stats = world_editor.read_world_stats(
+                Path(game_dir_str), target_world, player_uid
+            )
+        except Exception as exc:
+            return {"ok": False, "error": f"Не удалось прочитать мир: {exc}"}
+
+        try:
+            r = requests.post(
+                f"{self._market_base()}/stats/sync",
+                json=raw_stats,
+                headers=self._market_headers(),
+                timeout=8,
+            )
+            data = r.json()
+            if not data.get("ok"):
+                return {"ok": False, "error": data.get("error", "Ошибка синхронизации")}
+            gained = data.get("gained") or {}
+            gained_total = int(gained.get("total", 0))
+            new_ach = gained.get("new_achievements") or []
+
+            if gained_total > 0:
+                msg = f"Начислено +{gained_total} монет за статистику!"
+                if new_ach:
+                    titles = ", ".join(a["title"] for a in new_ach[:2])
+                    if len(new_ach) > 2:
+                        titles += f" и ещё {len(new_ach) - 2}"
+                    msg += f" Достижения: {titles}"
+            else:
+                msg = "Новых наград пока нет — поиграй ещё!"
+
+            return {
+                "ok": True,
+                "gained": gained,
+                "balance": data["balance"],
+                "stats": data["stats"],
+                "message": msg,
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"Ошибка сервера: {exc}"}
+
+    # --- Бесконечные квесты со сдачей предметов ---
+    def _enrich_quests(
+        self,
+        quests: list[dict],
+        world_folder: str | None = None,
+        player_uid: str | None = None,
+    ) -> list[dict]:
+        counts_map: dict[tuple[int, int], int] = {}
+        game_dir_str = (self.config.get("game_dir") or "").strip()
+        target_world = (world_folder or SKYBLOCK_WORLD_FOLDER).strip() or SKYBLOCK_WORLD_FOLDER
+
+        if game_dir_str and player_uid:
+            try:
+                inv = world_editor.get_inventory(Path(game_dir_str), target_world, player_uid)
+                for it in inv:
+                    if it.get("nbt_json"):
+                        continue
+                    key = (int(it["id"]), int(it.get("damage", 0)))
+                    counts_map[key] = counts_map.get(key, 0) + int(it["count"])
+            except Exception:
+                pass
+
+        enriched = []
+        for q in quests:
+            iid = int(q["item_id"])
+            dmg = int(q.get("damage", 0))
+            need = int(q["count"])
+            have = counts_map.get((iid, dmg), 0)
+            enriched.append(
+                {
+                    **q,
+                    "item_name": world_editor.item_label(iid, dmg),
+                    "have_count": have,
+                    "can_complete": have >= need,
+                }
+            )
+        return enriched
+
+    def get_quests(
+        self,
+        world_folder: str | None = None,
+        player_uid: str | None = None,
+    ) -> dict:
+        if not (self.config.get("auth_token") or "").strip():
+            return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+        try:
+            r = requests.get(
+                f"{self._market_base()}/quests",
+                headers=self._market_headers(),
+                timeout=8,
+            )
+            if r.status_code == 401:
+                return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+            data = r.json()
+            if not data.get("ok"):
+                return {"ok": False, "error": data.get("error", "Не удалось загрузить квесты")}
+            quests = self._enrich_quests(data.get("quests") or [], world_folder, player_uid)
+            return {"ok": True, "quests": quests}
+        except Exception as exc:
+            return {"ok": False, "error": f"Ошибка сети: {exc}"}
+
+    def complete_quest(
+        self,
+        slot: int,
+        quest_id: str,
+        world_folder: str,
+        player_uid: str,
+    ) -> dict:
+        if not self._delivery_lock.acquire(blocking=False):
+            return {"ok": False, "error": "Подожди завершения предыдущей операции с миром"}
+        try:
+            if not (self.config.get("auth_token") or "").strip():
+                return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+            if self._is_game_running():
+                return {
+                    "ok": False,
+                    "error": "Закрой Minecraft перед сдачей квеста, иначе игра перезапишет сохранение",
+                }
+            game_dir_str = (self.config.get("game_dir") or "").strip()
+            if not game_dir_str:
+                return {"ok": False, "error": "Сначала выбери папку с игрой"}
+            if not player_uid:
+                return {
+                    "ok": False,
+                    "error": "Сначала зайди в мир Skyblock один раз, чтобы создался профиль",
+                }
+
+            game_dir = Path(game_dir_str)
+            target_world = (world_folder or SKYBLOCK_WORLD_FOLDER).strip() or SKYBLOCK_WORLD_FOLDER
+
+            # Берём актуальные параметры квеста с сервера перед списанием предметов
+            q_resp = requests.get(
+                f"{self._market_base()}/quests",
+                headers=self._market_headers(),
+                timeout=8,
+            )
+            if q_resp.status_code == 401:
+                return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+            q_data = q_resp.json()
+            if not q_data.get("ok"):
+                return {"ok": False, "error": q_data.get("error", "Не удалось проверить квест")}
+
+            quest = next(
+                (
+                    q
+                    for q in (q_data.get("quests") or [])
+                    if int(q["slot"]) == int(slot) and str(q["id"]) == str(quest_id)
+                ),
+                None,
+            )
+            if not quest:
+                return {"ok": False, "error": "Квест уже обновился — нажми «Обновить»"}
+
+            item_id = int(quest["item_id"])
+            damage = int(quest.get("damage", 0))
+            count = int(quest["count"])
+
+            try:
+                world_editor.remove_item(
+                    game_dir,
+                    BACKUPS_DIR,
+                    target_world,
+                    player_uid,
+                    item_id,
+                    count,
+                    damage,
+                    nbt_json="",
+                )
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+
+            try:
+                r = requests.post(
+                    f"{self._market_base()}/quests/complete",
+                    json={"slot": int(slot), "quest_id": str(quest_id)},
+                    headers=self._market_headers(),
+                    timeout=10,
+                )
+                data = r.json()
+                if not data.get("ok"):
+                    raise RuntimeError(data.get("error", "Ошибка выполнения квеста"))
+            except Exception as exc:
+                # Возвращаем предметы в инвентарь, если сервер не принял сдачу
+                try:
+                    world_editor.add_item(
+                        game_dir,
+                        BACKUPS_DIR,
+                        target_world,
+                        player_uid,
+                        item_id,
+                        count,
+                        damage,
+                        nbt_json="",
+                    )
+                except Exception:
+                    pass
+                return {"ok": False, "error": f"Не удалось сдать квест: {exc}"}
+
+            quests = self._enrich_quests(data.get("quests") or [], target_world, player_uid)
+            reward_type = data.get("reward_type", "coins")
+            reward_coins = int(data.get("reward_coins", 0))
+            msg = (
+                "Сложный квест выполнен! Открываем обычный сундук..."
+                if reward_type == "common_crate"
+                else f"Квест выполнен! Начислено +{reward_coins} монет"
+            )
+
+            return {
+                "ok": True,
+                "reward_type": reward_type,
+                "reward_coins": reward_coins,
+                "crate_type": data.get("crate_type"),
+                "drops": data.get("drops") or [],
+                "balance": data.get("balance"),
+                "quests": quests,
+                "message": msg,
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"Ошибка: {exc}"}
+        finally:
+            self._delivery_lock.release()
+
+    def __init__(self):
+        self.config = load_config()
+        if not (self.config.get("game_dir") or "").strip():
+            bundled = updater.detect_bundled_game_dir()
+            if bundled:
+                self.config["game_dir"] = str(bundled)
+                self._save_config()
+        self._window = None
+        self._delivery_lock = threading.Lock()
+    # --- Аккаунты и сессии ---
+    def auth_check(self) -> dict:
+        token = (self.config.get("auth_token") or "").strip()
+        if not token:
+            return {"ok": True, "logged_in": False}
+        try:
+            r = requests.get(
+                f"{self._market_base()}/users/me",
+                headers=self._market_headers(),
+                timeout=8,
+            )
+            if r.status_code == 401:
+                self.config["auth_token"] = ""
+                persist_config(self.config)
+                return {"ok": True, "logged_in": False}
+            data = r.json()
+            if not data.get("ok"):
+                return {"ok": True, "logged_in": False}
+            self.config["username"] = data["username"]
+            persist_config(self.config)
+            return {
+                "ok": True,
+                "logged_in": True,
+                "username": data["username"],
+                "balance": data.get("balance", 0),
+            }
+        except Exception as exc:
+            return {"ok": False, "logged_in": False, "error": f"Нет связи с сервером: {exc}"}
+
+    def auth_register(self, username: str, password: str) -> dict:
+        try:
+            r = requests.post(
+                f"{self._market_base()}/auth/register",
+                json={"username": (username or "").strip(), "password": password or ""},
+                headers=self._market_headers(),
+                timeout=10,
+            )
+            data = r.json()
+            if not data.get("ok"):
+                return {"ok": False, "error": data.get("error", "Ошибка регистрации")}
+            self.config["username"] = data["username"]
+            self.config["auth_token"] = data["token"]
+            persist_config(self.config)
+            return {
+                "ok": True,
+                "username": data["username"],
+                "balance": data.get("balance", 0),
+                "message": f"Добро пожаловать, {data['username']}!",
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"Ошибка сети: {exc}"}
+
+    def auth_login(self, username: str, password: str) -> dict:
+        try:
+            r = requests.post(
+                f"{self._market_base()}/auth/login",
+                json={"username": (username or "").strip(), "password": password or ""},
+                headers=self._market_headers(),
+                timeout=10,
+            )
+            data = r.json()
+            if not data.get("ok"):
+                return {"ok": False, "error": data.get("error", "Не удалось войти")}
+            self.config["username"] = data["username"]
+            self.config["auth_token"] = data["token"]
+            persist_config(self.config)
+            return {
+                "ok": True,
+                "username": data["username"],
+                "balance": data.get("balance", 0),
+                "message": f"С возвращением, {data['username']}!",
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"Ошибка сети: {exc}"}
+
+    def auth_logout(self) -> dict:
+        try:
+            if self.config.get("auth_token"):
+                requests.post(
+                    f"{self._market_base()}/auth/logout",
+                    headers=self._market_headers(),
+                    timeout=5,
+                )
+        except Exception:
+            pass
+        self.config["auth_token"] = ""
+        self.config["username"] = ""
+        persist_config(self.config)
+        return {"ok": True, "message": "Ты вышел из аккаунта"}
+
+    # --- Менеджер скинов ---
+    def _find_game_char_png(self) -> Path | None:
+        game_dir_str = (self.config.get("game_dir") or "").strip()
+        if not game_dir_str:
+            return None
+        d = Path(game_dir_str)
+        for candidate in (
+            d / "Common" / "res" / "mob" / "char.png",
+            d / "Windows64" / "Common" / "res" / "mob" / "char.png",
+        ):
+            if candidate.exists():
+                return candidate
+        return None
+
+    def _save_skin_as_legacy_64x32(self, src_path: Path, dst_path: Path) -> None:
+        with Image.open(src_path) as raw_img:
+            img = raw_img.convert("RGBA")
+            w, h = img.size
+
+            if w == h:
+                base = img.crop((0, 0, w, h // 2))
+                overlays = (
+                    ((0, h // 2, w // 4, (h * 3) // 4), (0, h // 4)),                  # Штаны -> Нога
+                    ((w // 4, h // 2, (w * 5) // 8, (h * 3) // 4), (w // 4, h // 4)),  # Куртка -> Торс
+                    (((w * 5) // 8, h // 2, (w * 7) // 8, (h * 3) // 4), ((w * 5) // 8, h // 4)),  # Рукав -> Рука
+                )
+                for src_box, dst_xy in overlays:
+                    overlay = img.crop(src_box)
+                    dst_box = (dst_xy[0], dst_xy[1], dst_xy[0] + overlay.width, dst_xy[1] + overlay.height)
+                    merged = Image.alpha_composite(base.crop(dst_box), overlay)
+                    base.paste(merged, dst_xy)
+            elif w == h * 2:
+                base = img.copy()
+            else:
+                base = img.resize((64, 32), Image.Resampling.NEAREST)
+
+            if base.width < 64 or base.width % 64 != 0:
+                base = base.resize((64, 32), Image.Resampling.NEAREST)
+
+            s = base.width // 64
+
+            # 1. Если это скин с тонкими руками (Alex, 3px), перестраиваем UV руки под классические 4px
+            arm_gap = base.crop((54 * s, 20 * s, 56 * s, 32 * s))
+            if arm_gap.getchannel("A").getbbox() is None:
+                arm_src = base.crop((40 * s, 16 * s, 56 * s, 32 * s))
+                arm_fixed = Image.new("RGBA", (16 * s, 16 * s), (0, 0, 0, 0))
+                # Внешняя сторона (4x12)
+                arm_fixed.paste(arm_src.crop((0, 4 * s, 4 * s, 16 * s)), (0, 4 * s))
+                # Передняя сторона (3x12 -> 4x12)
+                arm_fixed.paste(
+                    arm_src.crop((4 * s, 4 * s, 7 * s, 16 * s)).resize((4 * s, 12 * s), Image.Resampling.NEAREST),
+                    (4 * s, 4 * s),
+                )
+                # Внутренняя сторона (4x12)
+                arm_fixed.paste(arm_src.crop((7 * s, 4 * s, 11 * s, 16 * s)), (8 * s, 4 * s))
+                # Задняя сторона (3x12 -> 4x12)
+                arm_fixed.paste(
+                    arm_src.crop((11 * s, 4 * s, 14 * s, 16 * s)).resize((4 * s, 12 * s), Image.Resampling.NEAREST),
+                    (12 * s, 4 * s),
+                )
+                # Верх и низ руки (3x4 -> 4x4)
+                arm_fixed.paste(
+                    arm_src.crop((4 * s, 0, 7 * s, 4 * s)).resize((4 * s, 4 * s), Image.Resampling.NEAREST),
+                    (4 * s, 0),
+                )
+                arm_fixed.paste(
+                    arm_src.crop((7 * s, 0, 10 * s, 4 * s)).resize((4 * s, 4 * s), Image.Resampling.NEAREST),
+                    (8 * s, 0),
+                )
+                base.paste(arm_fixed, (40 * s, 16 * s))
+
+            # 2. Убираем прозрачные пиксели на базовых частях тела (не трогая слой шлема 32..64, 0..16)
+            solid_regions = (
+                (8 * s, 0, 24 * s, 8 * s),        # Верх/низ головы
+                (0, 8 * s, 32 * s, 16 * s),       # Стороны головы
+                (4 * s, 16 * s, 12 * s, 20 * s),  # Верх/низ ноги
+                (0, 20 * s, 16 * s, 32 * s),      # Стороны ноги
+                (20 * s, 16 * s, 36 * s, 20 * s), # Верх/низ торса
+                (16 * s, 20 * s, 40 * s, 32 * s), # Стороны торса
+                (44 * s, 16 * s, 52 * s, 20 * s), # Верх/низ руки
+                (40 * s, 20 * s, 56 * s, 32 * s), # Стороны руки
+            )
+            px = base.load()
+            for x0, y0, x1, y1 in solid_regions:
+                for y in range(y0, y1):
+                    for x in range(x0, x1):
+                        r, g, b, a = px[x, y]
+                        if a == 0:
+                            fallback = (32, 32, 32, 255)
+                            if x > x0 and px[x - 1, y][3] > 0:
+                                fallback = (*px[x - 1, y][:3], 255)
+                            elif y > y0 and px[x, y - 1][3] > 0:
+                                fallback = (*px[x, y - 1][:3], 255)
+                            px[x, y] = fallback
+                        elif a < 255:
+                            px[x, y] = (r, g, b, 255)
+
+            base.save(dst_path, format="PNG")
+
+    def _apply_skin_to_game(self, skin_path: Path | None) -> bool:
+        char_png = self._find_game_char_png()
+        if not char_png:
+            return False
+        backup_png = char_png.with_name("char_original_backup.png")
+        if not backup_png.exists():
+            shutil.copy2(char_png, backup_png)
+        if skin_path and skin_path.exists():
+            self._save_skin_as_legacy_64x32(skin_path, char_png)
+            return True
+        if backup_png.exists():
+            shutil.copy2(backup_png, char_png)
+        return False
+
+
+    def list_skins(self) -> dict:
+        SKINS_DIR.mkdir(parents=True, exist_ok=True)
+        skins = []
+        for p in sorted(SKINS_DIR.glob("*.png"), key=lambda x: x.stat().st_mtime, reverse=True):
+            try:
+                b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+                skins.append(
+                    {
+                        "filename": p.name,
+                        "name": p.stem,
+                        "data_url": f"data:image/png;base64,{b64}",
+                    }
+                )
+            except Exception:
+                continue
+        return {
+            "ok": True,
+            "skins": skins,
+            "selected_skin": self.config.get("selected_skin", ""),
+        }
+
+    def upload_skin(self) -> dict:
+        if not self._window:
+            return {"ok": False, "error": "Окно ещё не инициализировано"}
+        try:
+            dialog_type = (
+                webview.FileDialog.OPEN
+                if hasattr(webview, "FileDialog")
+                else webview.OPEN_DIALOG
+            )
+            result = self._window.create_file_dialog(
+                dialog_type,
+                allow_multiple=False,
+                file_types=("PNG скины (*.png)",),
+            )
+            if not result:
+                return {"ok": False, "error": "Выбор отменён"}
+
+            src = Path(result if isinstance(result, str) else str(result[0]))
+            if src.suffix.lower() != ".png" or not src.exists():
+                return {"ok": False, "error": "Выбери файл скина в формате .png"}
+
+            SKINS_DIR.mkdir(parents=True, exist_ok=True)
+            target = SKINS_DIR / src.name
+            counter = 1
+            while target.exists():
+                target = SKINS_DIR / f"{src.stem}_{counter}.png"
+                counter += 1
+
+            shutil.copy2(src, target)
+            listing = self.list_skins()
+            return {
+                "ok": True,
+                "uploaded": target.name,
+                "skins": listing["skins"],
+                "selected_skin": listing["selected_skin"],
+                "message": f"Скин «{target.stem}» загружен",
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"Ошибка загрузки скина: {exc}"}
+
+    def equip_skin(self, filename: str) -> dict:
+        safe_name = Path(filename or "").name
+        skin_path = SKINS_DIR / safe_name
+        if not safe_name or not skin_path.exists():
+            return {"ok": False, "error": "Файл скина не найден"}
+
+        self.config["selected_skin"] = safe_name
+        persist_config(self.config)
+        applied = self._apply_skin_to_game(skin_path)
+        msg = (
+            f"Скин «{skin_path.stem}» надет и установлен в игру"
+            if applied
+            else f"Скин «{skin_path.stem}» выбран в лаунчере"
+        )
+        return {"ok": True, "selected_skin": safe_name, "message": msg}
+
+    def delete_skin(self, filename: str) -> dict:
+        safe_name = Path(filename or "").name
+        skin_path = SKINS_DIR / safe_name
+        if not safe_name or not skin_path.exists():
+            return {"ok": False, "error": "Файл скина не найден"}
+
+        try:
+            skin_path.unlink()
+        except Exception as exc:
+            return {"ok": False, "error": f"Не удалось удалить скин: {exc}"}
+
+        if self.config.get("selected_skin") == safe_name:
+            self.config["selected_skin"] = ""
+            persist_config(self.config)
+            self._apply_skin_to_game(None)
+
+        listing = self.list_skins()
+        return {
+            "ok": True,
+            "skins": listing["skins"],
+            "selected_skin": listing["selected_skin"],
+            "message": f"Скин «{skin_path.stem}» удалён",
+        }
+
+    def set_window(self, window):
+        self._window = window
+
+    # --- Внутренние хелперы ---
+    def _find_game_exe(self, game_dir_str: str) -> Path | None:
+        if not game_dir_str:
+            return None
+        d = Path(game_dir_str)
+        for candidate in (
+            d / "Minecraft.Client.exe",
+            d / "Windows64" / "Minecraft.Client.exe",
+        ):
+            if candidate.exists():
+                return candidate
+        return None
+
+    def _game_exe_exists(self, game_dir_str: str) -> bool:
+        return self._find_game_exe(game_dir_str) is not None
+
+    def _is_game_running(self) -> bool:
+        try:
+            out = subprocess.check_output(
+                ["tasklist", "/FI", "IMAGENAME eq Minecraft.Client.exe", "/NH"],
+                text=True,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            return "Minecraft.Client.exe" in out
+        except Exception:
+            return False
+
+    def _skyblock_dir(self) -> Path | None:
+        game_dir = (self.config.get("game_dir") or "").strip()
+        if not game_dir:
+            return None
+        return Path(game_dir) / "Windows64" / "GameHDD" / SKYBLOCK_WORLD_FOLDER
+
+    def _market_base(self) -> str:
+        url = (self.config.get("market_url") or DEFAULT_CONFIG["market_url"]).strip()
+        return url.rstrip("/")
+
+    def _market_headers(self) -> dict:
+        headers = {"Content-Type": "application/json"}
+        api_key = (self.config.get("market_api_key") or "").strip()
+        if api_key:
+            headers["X-API-Key"] = api_key
+        token = (self.config.get("auth_token") or "").strip()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        return headers
+
+    # --- Конфиг и выбор папки ---
+    def get_config(self) -> dict:
+        valid = self._game_exe_exists(self.config.get("game_dir", ""))
+        return {
+            "ok": True,
+            **self.config,
+            "valid": valid,
+            "exe_found": valid,
+            "skyblock_world": SKYBLOCK_WORLD_FOLDER,
+            "config": self.config,
+        }
+
+    def save_config(self, patch: dict) -> dict:
+        if not isinstance(patch, dict):
+            return {"ok": False, "error": "Некорректные настройки"}
+
+        allowed_keys = (
+            "game_dir",
+            "selected_skin",
+            "market_url",
+            "market_api_key",
+            "radmin_path",
+        )
+        for key in allowed_keys:
+            if key in patch:
+                self.config[key] = patch[key]
+
+        persist_config(self.config)
+        valid = self._game_exe_exists(self.config.get("game_dir", ""))
+        return {
+            "ok": True,
+            **self.config,
+            "valid": valid,
+            "exe_found": valid,
+            "skyblock_world": SKYBLOCK_WORLD_FOLDER,
+            "config": self.config,
+            "message": "Настройки сохранены",
+        }
+
+    def choose_game_dir(self) -> dict:
+        if not self._window:
+            return {"ok": False, "error": "Окно ещё не инициализировано"}
+        try:
+            dialog_type = (
+                webview.FileDialog.FOLDER
+                if hasattr(webview, "FileDialog")
+                else webview.FOLDER_DIALOG
+            )
+            result = self._window.create_file_dialog(dialog_type)
+            if not result:
+                return {"ok": False, "error": "Выбор отменён"}
+
+            folder = result if isinstance(result, str) else str(result[0])
+            self.config["game_dir"] = folder
+            persist_config(self.config)
+            valid = self._game_exe_exists(folder)
+
+            return {
+                "ok": True,
+                "game_dir": folder,
+                "path": folder,
+                "folder": folder,
+                "valid": valid,
+                "exe_found": valid,
+                "skyblock_world": SKYBLOCK_WORLD_FOLDER,
+                **self.config,
+                "config": self.config,
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"Ошибка выбора папки: {exc}"}
+
+    select_game_dir = choose_game_dir
+    pick_game_dir = choose_game_dir
+    browse_game_dir = choose_game_dir
+
+    # --- Шаблон Skyblock и запуск игры ---
+    def ensure_skyblock_world(self) -> dict:
+        target_dir = self._skyblock_dir()
+        if not target_dir:
+            return {"ok": False, "error": "Сначала выбери папку с игрой"}
+
+        template_save = TEMPLATE_DIR / "saveData.ms"
+        if not template_save.exists():
+            return {"ok": False, "error": "Не найден шаблон template/saveData.ms"}
+
+        target_save = target_dir / "saveData.ms"
+        if target_save.exists():
+            return {"ok": True, "created": False, "folder": SKYBLOCK_WORLD_FOLDER}
+
+        target_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(template_save, target_save)
+
+        thumb = TEMPLATE_DIR / "saveThumbnail.png"
+        if thumb.exists():
+            shutil.copy2(thumb, target_dir / "saveThumbnail.png")
+
+        return {
+            "ok": True,
+            "created": True,
+            "folder": SKYBLOCK_WORLD_FOLDER,
+            "message": "Создан базовый мир Skyblock",
+        }
+
+    def reset_skyblock_world(self) -> dict:
+        if self._is_game_running():
+            return {"ok": False, "error": "Сначала закрой Minecraft"}
+
+        target_dir = self._skyblock_dir()
+        if not target_dir:
+            return {"ok": False, "error": "Сначала выбери папку с игрой"}
+
+        target_save = target_dir / "saveData.ms"
+        if target_save.exists():
+            BACKUPS_DIR.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(target_save, BACKUPS_DIR / "SkyblockIsland_before_reset.ms")
+            target_save.unlink()
+
+        return self.ensure_skyblock_world()
+
+    def launch_game(self) -> dict:
+        if not (self.config.get("auth_token") or "").strip():
+            return {"ok": False, "error": "Сначала войди в аккаунт"}
+        game_dir_str = (self.config.get("game_dir") or "").strip()
+        exe_path = self._find_game_exe(game_dir_str)
+        if not exe_path:
+            return {"ok": False, "error": "Не найден Minecraft.Client.exe в выбранной папке"}
+
+        self.ensure_skyblock_world()
+
+        selected_skin = (self.config.get("selected_skin") or "").strip()
+        if selected_skin:
+            skin_file = SKINS_DIR / Path(selected_skin).name
+            if skin_file.exists():
+                self._apply_skin_to_game(skin_file)
+
+
+        username = (self.config.get("username") or "Player").strip() or "Player"
+        cmd = [str(exe_path), "-name", username, "-fullscreen"]
+
+        try:
+            subprocess.Popen(cmd, cwd=str(exe_path.parent))
+            return {"ok": True, "message": f"Запуск Minecraft как {username}..."}
+        except Exception as exc:
+            return {"ok": False, "error": f"Ошибка запуска: {exc}"}
+
+    # --- Друзья и RadminVPN ---
+    def add_friend(self, name: str, ip: str) -> dict:
+        name = (name or "").strip()
+        ip = (ip or "").strip()
+        if not name or not ip:
+            return {"ok": False, "error": "Укажи имя и IP друга"}
+        friends = list(self.config.get("friends") or [])
+        friends.append({"name": name, "ip": ip})
+        self.config["friends"] = friends
+        persist_config(self.config)
+        return {"ok": True, "friends": friends, "message": f"Друг {name} добавлен"}
+
+    def remove_friend(self, index: int) -> dict:
+        friends = list(self.config.get("friends") or [])
+        if index < 0 or index >= len(friends):
+            return {"ok": False, "error": "Запись не найдена"}
+        removed = friends.pop(index)
+        self.config["friends"] = friends
+        persist_config(self.config)
+        return {"ok": True, "friends": friends, "message": f"Удалён {removed['name']}"}
+
+    def get_radmin_status(self) -> dict:
+        running = False
+        connected = False
+        ip = None
+        try:
+            tasks = subprocess.check_output(
+                ["tasklist", "/NH"],
+                text=True,
+                errors="ignore",
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            running = "RvControlSvc.exe" in tasks or "RvRvpnGui.exe" in tasks
+        except Exception:
+            pass
+
+        try:
+            ipcfg = subprocess.check_output(
+                ["ipconfig"],
+                text=True,
+                errors="ignore",
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            match = re.search(r"\b(26\.\d{1,3}\.\d{1,3}\.\d{1,3})\b", ipcfg)
+            if match:
+                ip = match.group(1)
+                connected = True
+                running = True
+        except Exception:
+            pass
+
+        return {"ok": True, "running": running, "connected": connected, "ip": ip}
+
+    def start_radmin(self) -> dict:
+        exe = Path(self.config.get("radmin_path") or DEFAULT_CONFIG["radmin_path"])
+        if not exe.exists():
+            return {"ok": False, "error": f"RadminVPN не найден по пути: {exe}"}
+        try:
+            subprocess.Popen([str(exe)])
+            return {"ok": True, "message": "RadminVPN запускается..."}
+        except Exception as exc:
+            return {"ok": False, "error": f"Не удалось запустить RadminVPN: {exc}"}
+
+    # --- Чтение мира и инвентаря ---
+    def list_worlds(self) -> dict:
+        game_dir_str = (self.config.get("game_dir") or "").strip()
+        if not game_dir_str:
+            return {"ok": False, "error": "Сначала выбери папку с игрой"}
+        self.ensure_skyblock_world()
+        try:
+            worlds = world_editor.list_worlds(Path(game_dir_str))
+            return {"ok": True, "worlds": worlds}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def get_world_inventory(self, world_folder: str, player_uid: str) -> dict:
+        try:
+            items = world_editor.get_inventory(
+                Path(self.config["game_dir"]), world_folder, player_uid
+            )
+            return {"ok": True, "items": items}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    # --- Облачный рынок и кейсы ---
+    def market_status(self) -> dict:
+        username = (self.config.get("username") or "Player").strip()
+        base = self._market_base()
+        headers = self._market_headers()
+
+        try:
+            u_resp = requests.get(f"{base}/users/me", headers=headers, timeout=8)
+            if u_resp.status_code == 401:
+                return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+            u_res = u_resp.json()
+            l_res = requests.get(f"{base}/listings", headers=headers, timeout=8).json()
+            d_res = requests.get(f"{base}/deliveries", headers=headers, timeout=8).json()
+
+
+            if not u_res.get("ok"):
+                return {"ok": False, "error": u_res.get("error", "Ошибка профиля рынка")}
+
+            return {
+                "ok": True,
+                "username": username,
+                "balance": u_res.get("balance", 0),
+                "listings": [
+                    {
+                        **x,
+                        "item_name": world_editor.item_label(x["item_id"], x.get("damage", 0)),
+                        "nbt_summary": world_editor.format_nbt_summary(x.get("nbt_json")),
+                    }
+                    for x in l_res.get("listings", [])
+                ],
+                "deliveries": [
+                    {
+                        **x,
+                        "item_name": world_editor.item_label(x["item_id"], x.get("damage", 0)),
+                        "nbt_summary": world_editor.format_nbt_summary(x.get("nbt_json")),
+                    }
+                    for x in d_res.get("deliveries", [])
+                ],
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"Нет связи с рынком: {exc}"}
+
+    def market_sell_item(
+        self,
+        world_folder: str,
+        player_uid: str,
+        item_id: int,
+        count: int,
+        price: int,
+        damage: int = 0,
+        nbt_json: str = "",
+    ) -> dict:
+        if self._is_game_running():
+            return {"ok": False, "error": "Закрой Minecraft перед выставлением предмета на рынок"}
+
+        username = (self.config.get("username") or "Player").strip()
+        game_dir = Path(self.config["game_dir"])
+        nbt_str = nbt_json or ""
+
+        try:
+            world_editor.remove_item(
+                game_dir,
+                BACKUPS_DIR,
+                world_folder,
+                player_uid,
+                int(item_id),
+                int(count),
+                int(damage),
+                nbt_json=nbt_str,
+            )
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+        try:
+            r = requests.post(
+                f"{self._market_base()}/listings/create",
+                json={
+                    "seller": username,
+                    "item_id": int(item_id),
+                    "damage": int(damage),
+                    "count": int(count),
+                    "price": int(price),
+                    "nbt_json": nbt_str or None,
+                },
+                headers=self._market_headers(),
+                timeout=8,
+            )
+            data = r.json()
+            if not data.get("ok"):
+                raise RuntimeError(data.get("error", "Ошибка создания лота"))
+            return {"ok": True, "message": f"Лот выставлен за {price}"}
+        except Exception as exc:
+            try:
+                world_editor.add_item(
+                    game_dir,
+                    BACKUPS_DIR,
+                    world_folder,
+                    player_uid,
+                    int(item_id),
+                    int(count),
+                    int(damage),
+                    nbt_json=nbt_str,
+                )
+            except Exception:
+                pass
+            return {"ok": False, "error": f"Не удалось выставить лот: {exc}"}
+
+    def market_buy_listing(self, listing_id: int) -> dict:
+        username = (self.config.get("username") or "Player").strip()
+        try:
+            r = requests.post(
+                f"{self._market_base()}/listings/{int(listing_id)}/buy",
+                json={"buyer": username},
+                headers=self._market_headers(),
+                timeout=8,
+            )
+            data = r.json()
+            if not data.get("ok"):
+                return {"ok": False, "error": data.get("error", "Не удалось купить лот")}
+            return {
+                "ok": True,
+                "balance": data.get("balance"),
+                "message": "Куплено! Предмет ждёт в «Доставке» на вкладке «Игра»",
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"Ошибка покупки: {exc}"}
+
+    def market_claim_delivery(
+        self,
+        delivery_id: int,
+        world_folder: str,
+        player_uid: str,
+        item_id: int,
+        count: int,
+        damage: int = 0,
+        nbt_json: str = "",
+    ) -> dict:
+        if not self._delivery_lock.acquire(blocking=False):
+            return {"ok": False, "error": "Доставка уже выполняется, подожди пару секунд"}
+        try:
+            if self._is_game_running():
+                return {
+                    "ok": False,
+                    "error": "Закрой Minecraft перед выдачей предметов, иначе игра перезапишет сохранение",
+                }
+
+            username = (self.config.get("username") or "Player").strip()
+            game_dir = Path(self.config["game_dir"])
+            world_editor.add_item(
+                game_dir,
+                BACKUPS_DIR,
+                world_folder,
+                player_uid,
+                int(item_id),
+                int(count),
+                int(damage),
+                nbt_json=nbt_json or "",
+            )
+            r = requests.post(
+                f"{self._market_base()}/deliveries/{int(delivery_id)}/claim",
+                json={"username": username},
+                headers=self._market_headers(),
+                timeout=8,
+            )
+            data = r.json()
+            if not data.get("ok"):
+                return {"ok": False, "error": data.get("error", "Ошибка подтверждения доставки")}
+            return {"ok": True, "message": "Предмет доставлен на остров"}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        finally:
+            self._delivery_lock.release()
+
+    def market_claim_all_deliveries(self, world_folder: str, player_uid: str) -> dict:
+        if not self._delivery_lock.acquire(blocking=False):
+            return {"ok": False, "error": "Доставка уже выполняется, подожди пару секунд"}
+        try:
+            if self._is_game_running():
+                return {
+                    "ok": False,
+                    "error": "Закрой Minecraft перед выдачей предметов, иначе игра перезапишет сохранение",
+                }
+
+            username = (self.config.get("username") or "Player").strip()
+            game_dir = Path(self.config["game_dir"])
+            d_res = requests.get(
+                f"{self._market_base()}/deliveries",
+                params={"username": username},
+                headers=self._market_headers(),
+                timeout=8,
+            ).json()
+            deliveries = d_res.get("deliveries", [])
+            if not deliveries:
+                return {"ok": True, "claimed": 0, "remaining": 0, "message": "Доставок нет"}
+
+            claimed = 0
+            for d in deliveries:
+                try:
+                    world_editor.add_item(
+                        game_dir,
+                        BACKUPS_DIR,
+                        world_folder,
+                        player_uid,
+                        int(d["item_id"]),
+                        int(d["count"]),
+                        int(d["damage"]),
+                        nbt_json=d.get("nbt_json") or "",
+                    )
+                except Exception as inv_err:
+                    remaining = len(deliveries) - claimed
+                    return {
+                        "ok": False,
+                        "claimed": claimed,
+                        "remaining": remaining,
+                        "error": f"Выдано {claimed}, осталось {remaining}: {inv_err}",
+                    }
+
+                requests.post(
+                    f"{self._market_base()}/deliveries/{int(d['id'])}/claim",
+                    json={"username": username},
+                    headers=self._market_headers(),
+                    timeout=8,
+                )
+                claimed += 1
+
+            return {
+                "ok": True,
+                "claimed": claimed,
+                "remaining": 0,
+                "message": f"Все предметы ({claimed}) доставлены на остров",
+            }
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        finally:
+            self._delivery_lock.release()
+
+    def market_open_crate(self, crate_type: str) -> dict:
+        username = (self.config.get("username") or "Player").strip()
+        try:
+            r = requests.post(
+                f"{self._market_base()}/crates/open",
+                json={"username": username, "crate_type": crate_type},
+                headers=self._market_headers(),
+                timeout=10,
+            )
+            data = r.json()
+            if not data.get("ok"):
+                return {"ok": False, "error": data.get("error", "Не удалось открыть сундук")}
+            return {
+                "ok": True,
+                "balance": data["balance"],
+                "crate_type": data["crate_type"],
+                "drops": data["drops"],
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"Ошибка сервера: {exc}"}
+        
+    def check_update(self) -> dict:
+        return updater.check_update()
+
+    def apply_update(self) -> dict:
+        if self._is_game_running():
+            return {"ok": False, "error": "Закрой Minecraft перед обновлением лаунчера"}
+        res = updater.apply_update()
+        if res.get("ok"):
+            updater.schedule_restart(self._window, delay=0.6)
+        return res
+
+
+def main():
+    api = LauncherAPI()
+    window = webview.create_window(
+        "Skyblock Launcher (TU19)",
+        url=str(UI_DIR / "index.html"),
+        js_api=api,
+        width=1120,
+        height=740,
+        min_size=(920, 620),
+    )
+    api.set_window(window)
+    webview.start()
+
+
+if __name__ == "__main__":
+    main()

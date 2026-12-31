@@ -1,0 +1,1932 @@
+const $ = (id) => document.getElementById(id);
+
+let currentConfig = {};
+let activeWorldFolder = "SkyblockIsland";
+let activePlayerUid = null;
+let cachedDeliveries = [];
+let cachedQuests = [];
+let cachedAchievements = [];
+let loadedSkins = [];
+let isDeliveryBusy = false;
+let isQuestBusy = false;
+let isAutoSyncBusy = false;
+let isUpdatingApp = false;
+let pendingSellItem = null;
+let crateAnimTimer = null;
+let pendingCrateDrops = null;
+let authMode = "login";
+
+const RARITY_LABELS = {
+  common: "Обычный",
+  rare: "Редкий",
+  epic: "Эпический",
+  legendary: "Легендарный",
+};
+const RARITY_ORDER = { common: 0, rare: 1, epic: 2, legendary: 3 };
+const QUEST_DIFF_LABELS = {
+  easy: "Лёгкий",
+  medium: "Средний",
+  hard: "Сложный",
+};
+
+const ACHIEVEMENT_DESCRIPTIONS = {
+  openInventory: "Проживи 1 сутки, получи опыт, поставь любой блок или возьми предмет в инвентарь.",
+  mineWood: "Возьми в инвентарь бревно, доски или палки (либо поставь доски или верстак на острове).",
+  buildWorkBench: "Скрафти верстак и держи его в инвентаре или поставь на острове.",
+  buildPickaxe: "Скрафти любую кирку и держи её в инвентаре.",
+  buildFurnace: "Скрафти печь и держи её в инвентаре или поставь на острове.",
+  acquireIron: "Получи железный слиток, блок или любой железный предмет/броню в инвентарь (вёдра не считаются).",
+  buildHoe: "Скрафти любую мотыгу и держи её в инвентаре.",
+  makeBread: "Скрафти хлеб и держи его в инвентаре.",
+  bakeCake: "Скрафти торт и держи его в инвентаре или поставь на острове.",
+  buildBetterPickaxe: "Скрафти каменную, железную, золотую или алмазную кирку и держи её в инвентаре.",
+  cookFish: "Пожарь рыбу и держи её в инвентаре.",
+  onARail: "Поставь минимум 10 рельс на острове или держи вагонетку в инвентаре.",
+  buildSword: "Скрафти любой меч и держи его в инвентаре.",
+  killEnemy: "Получи в инвентарь дроп с враждебных мобов (гнилая плоть, кость, стрела, порох, нить, паучий глаз, жемчуг Края или стержень ифрита).",
+  killCow: "Получи в инвентарь кожу или сырую/жареную говядину.",
+  flyPig: "Получи седло и держи его в инвентаре.",
+  snipeSkeleton: "Держи в инвентаре одновременно лук и стрелы.",
+  diamonds: "Получи алмаз, алмазный блок, алмазный инструмент/броню, проигрыватель или стол зачарований.",
+  portal: "Построй и зажги портал в Ад прямо на острове в Обычном мире.",
+  ghast: "Получи слезу гаста и держи её в инвентаре.",
+  blazeRod: "Получи огненный стержень или огненный порошок в инвентарь.",
+  potion: "Скрафти зелье или варочную стойку (в инвентаре или поставь на острове).",
+  theEnd: "Получи эндерняк или яйцо дракона (в инвентаре или поставь в Обычном мире).",
+  theEnd2: "Получи яйцо дракона (в инвентаре или поставь в Обычном мире).",
+  enchantments: "Скрафти стол зачарований и держи его в инвентаре или поставь на острове.",
+  overkill: "Держи в инвентаре зачарованный меч или накопи 20+ уровень опыта.",
+  bookcase: "Скрафти книжную полку и держи её в инвентаре или поставь на острове.",
+};
+
+// --- Текстуры Minecraft (включая подсолнух для монет) ---
+const TEX_BASE =
+  "https://raw.githubusercontent.com/InventivetalentDev/minecraft-assets/1.12.2/assets/minecraft/textures/";
+
+const SUNFLOWER_FALLBACK =
+  "data:image/svg+xml;utf8," +
+  encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" shape-rendering="crispEdges">
+      <rect x="6" y="1" width="4" height="2" fill="#facc15"/>
+      <rect x="3" y="3" width="10" height="10" fill="#eab308"/>
+      <rect x="1" y="6" width="14" height="4" fill="#facc15"/>
+      <rect x="6" y="13" width="4" height="2" fill="#facc15"/>
+      <rect x="5" y="5" width="6" height="6" fill="#713f12"/>
+      <rect x="6" y="6" width="4" height="4" fill="#451a03"/>
+    </svg>`
+  );
+const SUNFLOWER_URL = `${TEX_BASE}blocks/double_plant_sunflower_front.png`;
+
+const ITEM_TEXTURES = {
+  "1": "blocks/stone.png",
+  "2": "blocks/grass_side.png",
+  "3": "blocks/dirt.png",
+  "4": "blocks/cobblestone.png",
+  "5": "blocks/planks_oak.png",
+  "5:1": "blocks/planks_spruce.png",
+  "5:2": "blocks/planks_birch.png",
+  "5:3": "blocks/planks_jungle.png",
+  "6": "blocks/sapling_oak.png",
+  "6:1": "blocks/sapling_spruce.png",
+  "6:2": "blocks/sapling_birch.png",
+  "6:3": "blocks/sapling_jungle.png",
+  "7": "blocks/bedrock.png",
+  "12": "blocks/sand.png",
+  "13": "blocks/gravel.png",
+  "14": "blocks/gold_ore.png",
+  "15": "blocks/iron_ore.png",
+  "16": "blocks/coal_ore.png",
+  "17": "blocks/log_oak.png",
+  "17:1": "blocks/log_spruce.png",
+  "17:2": "blocks/log_birch.png",
+  "17:3": "blocks/log_jungle.png",
+  "19": "blocks/sponge.png",
+  "20": "blocks/glass.png",
+  "35": "blocks/wool_colored_white.png",
+  "45": "blocks/brick.png",
+  "47": "blocks/bookshelf.png",
+  "48": "blocks/cobblestone_mossy.png",
+  "49": "blocks/obsidian.png",
+  "50": "blocks/torch_on.png",
+  "54": "blocks/planks_oak.png",
+  "58": "blocks/crafting_table_front.png",
+  "61": "blocks/furnace_front_off.png",
+  "79": "blocks/ice.png",
+  "80": "blocks/snow.png",
+  "81": "blocks/cactus_side.png",
+  "82": "blocks/clay.png",
+  "86": "blocks/pumpkin_face_off.png",
+  "87": "blocks/netherrack.png",
+  "88": "blocks/soul_sand.png",
+  "89": "blocks/glowstone.png",
+  "98": "blocks/stonebrick.png",
+  "98:1": "blocks/stonebrick_mossy.png",
+  "98:2": "blocks/stonebrick_cracked.png",
+  "98:3": "blocks/stonebrick_carved.png",
+  "110": "blocks/mycelium_side.png",
+  "112": "blocks/nether_brick.png",
+  "120": "blocks/endframe_top.png",
+  "121": "blocks/end_stone.png",
+  "122": "blocks/dragon_egg.png",
+  "138": "blocks/beacon.png",
+  "155": "blocks/quartz_block_side.png",
+  "170": "blocks/hay_block_side.png",
+  "172": "blocks/hardened_clay.png",
+  "173": "blocks/coal_block.png",
+  "256": "items/iron_shovel.png",
+  "257": "items/iron_pickaxe.png",
+  "258": "items/iron_axe.png",
+  "259": "items/flint_and_steel.png",
+  "260": "items/apple.png",
+  "261": "items/bow_standby.png",
+  "262": "items/arrow.png",
+  "263": "items/coal.png",
+  "264": "items/diamond.png",
+  "265": "items/iron_ingot.png",
+  "266": "items/gold_ingot.png",
+  "267": "items/iron_sword.png",
+  "276": "items/diamond_sword.png",
+  "277": "items/diamond_shovel.png",
+  "278": "items/diamond_pickaxe.png",
+  "279": "items/diamond_axe.png",
+  "280": "items/stick.png",
+  "287": "items/string.png",
+  "288": "items/feather.png",
+  "289": "items/gunpowder.png",
+  "295": "items/seeds_wheat.png",
+  "296": "items/wheat.png",
+  "297": "items/bread.png",
+  "318": "items/flint.png",
+  "322": "items/apple_golden.png",
+  "325": "items/bucket_empty.png",
+  "326": "items/bucket_water.png",
+  "327": "items/bucket_lava.png",
+  "329": "items/saddle.png",
+  "331": "items/redstone_dust.png",
+  "332": "items/snowball.png",
+  "334": "items/leather.png",
+  "337": "items/clay_ball.png",
+  "338": "items/reeds.png",
+  "340": "items/book_normal.png",
+  "341": "items/slimeball.png",
+  "344": "items/egg.png",
+  "348": "items/glowstone_dust.png",
+  "351:3": "items/dye_powder_brown.png",
+  "351:4": "items/dye_powder_blue.png",
+  "352": "items/bone.png",
+  "358": "items/map_filled.png",
+  "361": "items/seeds_pumpkin.png",
+  "362": "items/seeds_melon.png",
+  "368": "items/ender_pearl.png",
+  "369": "items/blaze_rod.png",
+  "370": "items/ghast_tear.png",
+  "372": "items/nether_wart.png",
+  "381": "items/ender_eye.png",
+  "383": "items/spawn_egg.png",
+  "384": "items/experience_bottle.png",
+  "388": "items/emerald.png",
+  "397": "items/skull_skeleton.png",
+  "397:0": "items/skull_skeleton.png",
+  "397:1": "items/skull_wither.png",
+  "397:2": "items/skull_zombie.png",
+  "397:3": "items/skull_steve.png",
+  "397:4": "items/skull_creeper.png",
+  "399": "items/nether_star.png",
+  "403": "items/book_enchanted.png",
+  "406": "items/quartz.png",
+  "420": "items/lead.png",
+  "421": "items/name_tag.png",
+  "2256": "items/record_13.png",
+  "2257": "items/record_cat.png",
+  "2258": "items/record_blocks.png",
+  "2259": "items/record_chirp.png",
+  "2260": "items/record_far.png",
+  "2261": "items/record_mall.png",
+  "2262": "items/record_mellohi.png",
+  "2263": "items/record_stal.png",
+  "2264": "items/record_strad.png",
+  "2265": "items/record_ward.png",
+  "2266": "items/record_11.png",
+  "2267": "items/record_wait.png",
+};
+
+const FALLBACK_ICON_SVG =
+  "data:image/svg+xml;utf8," +
+  encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" shape-rendering="crispEdges">
+      <rect x="2" y="2" width="12" height="12" fill="#3b4252"/>
+      <rect x="3" y="3" width="10" height="4" fill="#6b7280"/>
+      <rect x="3" y="7" width="10" height="6" fill="#4b5563"/>
+    </svg>`
+  );
+
+function getItemIconUrl(itemId, damage = 0) {
+  const key = `${itemId}:${damage}`;
+  const rel = ITEM_TEXTURES[key] || ITEM_TEXTURES[String(itemId)];
+  return rel ? `${TEX_BASE}${rel}` : FALLBACK_ICON_SVG;
+}
+
+function isEnchantedItem(itemId, damage, nbtJson) {
+  return (
+    Boolean(nbtJson) ||
+    Number(itemId) === 403 ||
+    (Number(itemId) === 322 && Number(damage) === 1) ||
+    Number(itemId) === 399
+  );
+}
+
+function renderItemIconHtml(itemId, damage = 0, nbtJson = "") {
+  const url = getItemIconUrl(itemId, damage);
+  const glint = isEnchantedItem(itemId, damage, nbtJson);
+  return `
+    <div class="item-icon-box${glint ? " enchanted" : ""}">
+      <img class="item-icon-img" src="${url}" alt="" loading="lazy"
+           onerror="this.onerror=null;this.src='${FALLBACK_ICON_SVG}';" />
+    </div>
+  `;
+}
+
+function renderCoinIconHtml(small = true) {
+  return `<img class="coin-icon${small ? " sm" : ""}" src="${SUNFLOWER_URL}" alt="" onerror="this.onerror=null;this.src='${SUNFLOWER_FALLBACK}';" />`;
+}
+
+function initCoinIcons() {
+  document.querySelectorAll(".coin-icon").forEach((img) => {
+    img.src = SUNFLOWER_URL;
+    img.onerror = () => {
+      img.onerror = null;
+      img.src = SUNFLOWER_FALLBACK;
+    };
+  });
+}
+
+// --- Авторизация и регистрация ---
+function setAuthMode(mode) {
+  authMode = mode;
+  document.querySelectorAll(".auth-tab-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.authMode === mode);
+  });
+  const confirmWrap = $("authConfirmWrap");
+  const confirmInput = $("authPasswordConfirmInput");
+  const submitBtn = $("authSubmitBtn");
+  const errBox = $("authError");
+  if (confirmWrap) confirmWrap.classList.toggle("hidden", mode !== "register");
+  if (confirmInput) confirmInput.required = mode === "register";
+  if (submitBtn) submitBtn.textContent = mode === "register" ? "Создать аккаунт" : "Войти";
+  if (errBox) errBox.classList.add("hidden");
+}
+
+function showAuthOverlay(show) {
+  const overlay = $("authOverlay");
+  if (!overlay) return;
+  overlay.classList.toggle("open", show);
+  overlay.setAttribute("aria-hidden", show ? "false" : "true");
+  if (show) {
+    setTimeout(() => $("authUsernameInput")?.focus(), 100);
+  }
+}
+
+async function handleAuthSubmit(e) {
+  e.preventDefault();
+  const username = ($("authUsernameInput")?.value || "").trim();
+  const password = $("authPasswordInput")?.value || "";
+  const confirm = $("authPasswordConfirmInput")?.value || "";
+  const errBox = $("authError");
+  const submitBtn = $("authSubmitBtn");
+
+  if (errBox) errBox.classList.add("hidden");
+
+  if (authMode === "register" && password !== confirm) {
+    if (errBox) {
+      errBox.textContent = "Пароли не совпадают";
+      errBox.classList.remove("hidden");
+    }
+    return;
+  }
+
+  if (submitBtn) submitBtn.disabled = true;
+  try {
+    const res =
+      authMode === "register"
+        ? await window.pywebview.api.auth_register(username, password)
+        : await window.pywebview.api.auth_login(username, password);
+
+    if (!res.ok) {
+      if (errBox) {
+        errBox.textContent = res.error || "Ошибка авторизации";
+        errBox.classList.remove("hidden");
+      }
+      return;
+    }
+
+    $("authPasswordInput").value = "";
+    $("authPasswordConfirmInput").value = "";
+    showAuthOverlay(false);
+    showToast(res.message);
+    await loadConfig();
+    await Promise.all([loadSkins(), loadMarket(), syncSkyblockInventory(), loadStats()]);
+    await loadQuests();
+    await autoSyncWorldProgress(false);
+  } finally {
+    if (submitBtn) submitBtn.disabled = false;
+  }
+}
+
+async function handleLogout() {
+  const res = await window.pywebview.api.auth_logout();
+  if (res.ok) {
+    currentConfig.username = "";
+    cachedDeliveries = [];
+    cachedQuests = [];
+    cachedAchievements = [];
+    const accEl = $("accountUsername");
+    if (accEl) accEl.textContent = "—";
+    updateBalanceDisplays("—");
+    updateDeliveryBadge(0);
+    updateQuestsBadge([]);
+    setAuthMode("login");
+    showAuthOverlay(true);
+    showToast(res.message);
+  }
+}
+
+// --- Менеджер скинов (пиксельный рендер .png на canvas) ---
+function createSkinBodyCanvas(dataUrl, scale = 6) {
+  const canvas = document.createElement("canvas");
+  canvas.className = "skin-canvas";
+  canvas.width = 16 * scale;
+  canvas.height = 32 * scale;
+  const ctx = canvas.getContext("2d");
+  ctx.imageSmoothingEnabled = false;
+
+  const img = new Image();
+  img.onload = () => {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.imageSmoothingEnabled = false;
+    const is64 = img.height >= 64;
+
+    const drawPart = (sx, sy, sw, sh, dx, dy) => {
+      ctx.drawImage(img, sx, sy, sw, sh, dx * scale, dy * scale, sw * scale, sh * scale);
+    };
+
+    const drawMirrored = (sx, sy, sw, sh, dx, dy) => {
+      ctx.save();
+      ctx.translate((dx + sw) * scale, dy * scale);
+      ctx.scale(-1, 1);
+      ctx.drawImage(img, sx, sy, sw, sh, 0, 0, sw * scale, sh * scale);
+      ctx.restore();
+    };
+
+    // Голова + второй слой шлема
+    drawPart(8, 8, 8, 8, 4, 0);
+    drawPart(40, 8, 8, 8, 4, 0);
+    // Торс
+    drawPart(20, 20, 8, 12, 4, 8);
+    // Правая и левая руки
+    drawPart(44, 20, 4, 12, 0, 8);
+    if (is64) drawPart(36, 52, 4, 12, 12, 8);
+    else drawMirrored(44, 20, 4, 12, 12, 8);
+    // Правая и левая ноги
+    drawPart(4, 20, 4, 12, 4, 20);
+    if (is64) drawPart(20, 52, 4, 12, 8, 20);
+    else drawMirrored(4, 20, 4, 12, 8, 20);
+
+    // Вторые слои для скинов 64×64
+    if (is64) {
+      drawPart(20, 36, 8, 12, 4, 8);
+      drawPart(44, 36, 4, 12, 0, 8);
+      drawPart(52, 52, 4, 12, 12, 8);
+      drawPart(4, 36, 4, 12, 4, 20);
+      drawPart(4, 52, 4, 12, 8, 20);
+    }
+  };
+  img.src = dataUrl;
+  return canvas;
+}
+
+function renderMainSkinPreview() {
+  const host = $("skinPreview");
+  const nameLabel = $("selectedSkinName");
+  if (!host) return;
+
+  const selected = currentConfig.selected_skin || "";
+  const found = loadedSkins.find((s) => s.filename === selected);
+
+  if (found) {
+    host.innerHTML = "";
+    host.appendChild(createSkinBodyCanvas(found.data_url, 8));
+    if (nameLabel) nameLabel.textContent = found.name;
+  } else {
+    if (nameLabel) nameLabel.textContent = "Стандартный";
+    host.innerHTML = `
+      <svg class="skin-svg" viewBox="0 0 16 32" shape-rendering="crispEdges">
+        <rect x="4" y="1" width="8" height="8" fill="#c89673"/>
+        <rect x="4" y="1" width="8" height="2" fill="#3b2718"/>
+        <rect x="5" y="5" width="1" height="1" fill="#ffffff"/>
+        <rect x="6" y="5" width="1" height="1" fill="#3b479e"/>
+        <rect x="9" y="5" width="1" height="1" fill="#3b479e"/>
+        <rect x="10" y="5" width="1" height="1" fill="#ffffff"/>
+        <rect x="6" y="7" width="4" height="1" fill="#804e3b"/>
+        <rect x="4" y="9" width="8" height="11" fill="#00a6a6"/>
+        <rect x="1" y="9" width="3" height="5" fill="#008f8f"/>
+        <rect x="1" y="14" width="3" height="6" fill="#c89673"/>
+        <rect x="12" y="9" width="3" height="5" fill="#008f8f"/>
+        <rect x="12" y="14" width="3" height="6" fill="#c89673"/>
+        <rect x="4" y="20" width="4" height="9" fill="#3b3bb0"/>
+        <rect x="8" y="20" width="4" height="9" fill="#3b3bb0"/>
+        <rect x="4" y="29" width="4" height="2" fill="#4b4b4b"/>
+        <rect x="8" y="29" width="4" height="2" fill="#4b4b4b"/>
+      </svg>
+    `;
+  }
+}
+
+function renderSkinsModalGrid() {
+  const grid = $("skinsGrid");
+  if (!grid) return;
+  grid.innerHTML = "";
+
+  if (!loadedSkins.length) {
+    grid.innerHTML = `<div class="hint">Скинов пока нет. Нажми «Загрузить скин», чтобы выбрать .png файл.</div>`;
+    return;
+  }
+
+  const selected = currentConfig.selected_skin || "";
+  loadedSkins.forEach((skin) => {
+    const isEquipped = skin.filename === selected;
+    const card = document.createElement("div");
+    card.className = `skin-card${isEquipped ? " equipped" : ""}`;
+
+    const preview = document.createElement("div");
+    preview.className = "skin-card-preview";
+    preview.appendChild(createSkinBodyCanvas(skin.data_url, 6));
+
+    const nameEl = document.createElement("div");
+    nameEl.className = "skin-card-name";
+    nameEl.textContent = skin.name;
+
+    const actions = document.createElement("div");
+    actions.className = "skin-card-actions";
+    actions.innerHTML = `
+      <button class="btn ${isEquipped ? "secondary" : "primary"}" data-equip="1" type="button" ${isEquipped ? "disabled" : ""}>
+        ${isEquipped ? "Надет" : "Надеть"}
+      </button>
+      <button class="btn danger" data-del="1" type="button">Удалить</button>
+    `;
+
+    actions.querySelector('[data-equip="1"]').onclick = async () => {
+      const res = await window.pywebview.api.equip_skin(skin.filename);
+      if (res.ok) {
+        currentConfig.selected_skin = res.selected_skin;
+        renderMainSkinPreview();
+        renderSkinsModalGrid();
+        showToast(res.message);
+      } else {
+        showToast(res.error, true);
+      }
+    };
+
+    actions.querySelector('[data-del="1"]').onclick = async () => {
+      const res = await window.pywebview.api.delete_skin(skin.filename);
+      if (res.ok) {
+        loadedSkins = res.skins || [];
+        currentConfig.selected_skin = res.selected_skin || "";
+        renderMainSkinPreview();
+        renderSkinsModalGrid();
+        showToast(res.message);
+      } else {
+        showToast(res.error, true);
+      }
+    };
+
+    card.appendChild(preview);
+    card.appendChild(nameEl);
+    card.appendChild(actions);
+    grid.appendChild(card);
+  });
+}
+
+async function loadSkins() {
+  const res = await window.pywebview.api.list_skins();
+  if (res && res.ok) {
+    loadedSkins = res.skins || [];
+    if (res.selected_skin !== undefined) {
+      currentConfig.selected_skin = res.selected_skin;
+    }
+    renderMainSkinPreview();
+    renderSkinsModalGrid();
+  }
+}
+
+async function handleUploadSkin() {
+  const btn = $("uploadSkinBtn");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await window.pywebview.api.upload_skin();
+    if (res && res.ok) {
+      loadedSkins = res.skins || [];
+      renderSkinsModalGrid();
+      showToast(res.message);
+    } else if (res?.error && res.error !== "Выбор отменён") {
+      showToast(res.error, true);
+    }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function openSkinModal() {
+  loadSkins();
+  const modal = $("skinModal");
+  if (!modal) return;
+  modal.classList.add("open");
+  modal.setAttribute("aria-hidden", "false");
+}
+
+function closeSkinModal() {
+  const modal = $("skinModal");
+  if (!modal) return;
+  modal.classList.remove("open");
+  modal.setAttribute("aria-hidden", "true");
+}
+
+// --- Пиксельные SVG-модельки сундуков ---
+function getChestSvg(type) {
+  if (type === "ender") {
+    return `
+      <svg class="mc-chest-svg" viewBox="0 0 32 32" shape-rendering="crispEdges">
+        <g class="chest-base">
+          <rect x="4" y="14" width="24" height="14" fill="#0b1416"/>
+          <rect x="5" y="15" width="22" height="12" fill="#132a2e"/>
+          <rect x="6" y="16" width="20" height="10" fill="#1b3d42"/>
+          <rect x="6" y="18" width="20" height="2" fill="#143035"/>
+          <rect x="6" y="22" width="20" height="2" fill="#143035"/>
+          <rect x="8" y="17" width="2" height="2" fill="#2c696f"/>
+          <rect x="21" y="21" width="2" height="2" fill="#2c696f"/>
+          <rect x="13" y="15" width="6" height="4" fill="#0b1416"/>
+          <rect x="14" y="15" width="4" height="3" fill="#2e1a47"/>
+        </g>
+        <g class="chest-lid">
+          <rect x="4" y="6" width="24" height="9" fill="#0b1416"/>
+          <rect x="5" y="7" width="22" height="7" fill="#18363b"/>
+          <rect x="6" y="8" width="20" height="5" fill="#224c52"/>
+          <rect x="6" y="8" width="20" height="1" fill="#326c73"/>
+          <rect x="13" y="11" width="6" height="5" fill="#0b1416"/>
+          <rect x="14" y="12" width="4" height="3" fill="#a855f7"/>
+          <rect x="15" y="13" width="2" height="1" fill="#e9d5ff"/>
+        </g>
+      </svg>
+    `;
+  }
+  return `
+    <svg class="mc-chest-svg" viewBox="0 0 32 32" shape-rendering="crispEdges">
+      <g class="chest-base">
+        <rect x="4" y="14" width="24" height="14" fill="#3b230d"/>
+        <rect x="5" y="15" width="22" height="12" fill="#8f5b22"/>
+        <rect x="6" y="16" width="20" height="10" fill="#a86e2b"/>
+        <rect x="6" y="19" width="20" height="1" fill="#7c4d1b"/>
+        <rect x="6" y="23" width="20" height="1" fill="#7c4d1b"/>
+        <rect x="5" y="15" width="2" height="12" fill="#5e3a16"/>
+        <rect x="25" y="15" width="2" height="12" fill="#5e3a16"/>
+        <rect x="13" y="15" width="6" height="4" fill="#3b230d"/>
+        <rect x="14" y="15" width="4" height="3" fill="#b4b8bf"/>
+      </g>
+      <g class="chest-lid">
+        <rect x="4" y="6" width="24" height="9" fill="#3b230d"/>
+        <rect x="5" y="7" width="22" height="7" fill="#a86e2b"/>
+        <rect x="6" y="8" width="20" height="5" fill="#bf8034"/>
+        <rect x="6" y="8" width="20" height="1" fill="#d89b4b"/>
+        <rect x="5" y="7" width="2" height="7" fill="#5e3a16"/>
+        <rect x="25" y="7" width="2" height="7" fill="#5e3a16"/>
+        <rect x="13" y="11" width="6" height="5" fill="#3b230d"/>
+        <rect x="14" y="12" width="4" height="3" fill="#e2e8f0"/>
+        <rect x="15" y="13" width="2" height="1" fill="#94a3b8"/>
+      </g>
+    </svg>
+  `;
+}
+
+// --- Тосты ---
+let toastTimer = null;
+function showToast(message, isError = false) {
+  let toast = $("toast");
+  if (!toast) {
+    toast = document.createElement("div");
+    toast.id = "toast";
+    toast.style.cssText =
+      "position:fixed;right:20px;bottom:20px;padding:12px 16px;border-radius:10px;" +
+      "font-size:14px;color:#fff;z-index:3500;transition:opacity 0.2s ease,transform 0.2s ease;" +
+      "opacity:0;transform:translateY(8px);pointer-events:none;";
+    document.body.appendChild(toast);
+  }
+  toast.textContent = message;
+  toast.style.background = isError ? "#c0392b" : "#1f7a4c";
+  toast.style.opacity = "1";
+  toast.style.transform = "translateY(0)";
+
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    toast.style.opacity = "0";
+    toast.style.transform = "translateY(8px)";
+  }, 3000);
+}
+
+// --- Вкладки ---
+function setupTabs() {
+  const buttons = document.querySelectorAll(".nav-btn[data-tab]");
+  const tabs = document.querySelectorAll(".tab");
+
+  buttons.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.dataset.tab;
+      buttons.forEach((b) => b.classList.toggle("active", b === btn));
+      tabs.forEach((t) => t.classList.toggle("active", t.id === `tab-${target}`));
+
+      if (target === "market") {
+        loadMarket();
+        syncSkyblockInventory();
+      } else if (target === "game") {
+        loadMarket();
+        loadQuests();
+        autoSyncWorldProgress(false);
+      }
+    });
+  });
+}
+
+// --- Конфиг, профиль и запуск ---
+function applyConfigToUI(res) {
+  const cfg = res?.config ? { ...res.config, ...res } : res || {};
+  currentConfig = cfg;
+  activeWorldFolder = cfg.skyblock_world || "SkyblockIsland";
+
+  const gameDir = (cfg.game_dir || "").trim();
+  const dirText = $("gameDirText");
+  if (dirText) dirText.textContent = gameDir || "Папка игры не выбрана";
+
+  const statusPill = $("statusPill");
+  if (statusPill) {
+    if (!gameDir) {
+      statusPill.textContent = "Папка игры не выбрана";
+      statusPill.classList.remove("ok");
+    } else if (cfg.valid === false || cfg.exe_found === false) {
+      statusPill.textContent = "Не найден Minecraft.Client.exe";
+      statusPill.classList.remove("ok");
+    } else {
+      statusPill.textContent = "Игра готова к запуску";
+      statusPill.classList.add("ok");
+    }
+  }
+
+  const accEl = $("accountUsername");
+  if (accEl) accEl.textContent = cfg.username || "—";
+
+  renderMainSkinPreview();
+
+  if (Array.isArray(cfg.friends)) {
+    renderFriends(cfg.friends);
+  }
+}
+
+async function loadConfig() {
+  const res = await window.pywebview.api.get_config();
+  if (res && res.ok) {
+    applyConfigToUI(res);
+  } else if (res?.error) {
+    showToast(res.error, true);
+  }
+}
+
+async function handleChooseGameDir() {
+  const res = await window.pywebview.api.choose_game_dir();
+  if (res && res.ok) {
+    applyConfigToUI(res);
+    showToast(`Папка выбрана: ${res.game_dir}`);
+    await syncSkyblockInventory();
+    loadQuests();
+    autoSyncWorldProgress(false);
+  } else if (res?.error && res.error !== "Выбор отменён") {
+    showToast(res.error, true);
+  }
+}
+
+async function handleLaunchGame() {
+  const res = await window.pywebview.api.launch_game();
+  if (res && res.ok) {
+    showToast(res.message || "Игра запускается...");
+  } else {
+    showToast(res?.error || "Не удалось запустить игру", true);
+  }
+}
+
+// --- Друзья ---
+function renderFriends(friends) {
+  const list = $("friendsList");
+  if (!list) return;
+  list.innerHTML = "";
+
+  if (!friends.length) {
+    list.innerHTML = `<div class="hint">Список друзей пуст.</div>`;
+    return;
+  }
+
+  friends.forEach((f, idx) => {
+    const row = document.createElement("div");
+    row.className = "list-item";
+    row.innerHTML = `
+      <div>
+        <strong>${f.name}</strong>
+        <div class="hint">${f.ip}</div>
+      </div>
+      <div class="actions">
+        <button class="btn secondary" data-copy="1" type="button">Копировать IP</button>
+        <button class="btn danger" data-remove="1" type="button">×</button>
+      </div>
+    `;
+    row.querySelector('[data-copy="1"]').onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(f.ip);
+        showToast(`IP ${f.ip} скопирован`);
+      } catch {
+        showToast("Не удалось скопировать IP", true);
+      }
+    };
+    row.querySelector('[data-remove="1"]').onclick = async () => {
+      const res = await window.pywebview.api.remove_friend(idx);
+      if (res.ok) {
+        renderFriends(res.friends);
+        showToast(res.message);
+      } else {
+        showToast(res.error, true);
+      }
+    };
+    list.appendChild(row);
+  });
+}
+
+async function handleAddFriend() {
+  const nameEl = $("friendNameInput");
+  const ipEl = $("friendIpInput");
+  if (!nameEl || !ipEl) return;
+
+  const res = await window.pywebview.api.add_friend(nameEl.value, ipEl.value);
+  if (res.ok) {
+    nameEl.value = "";
+    ipEl.value = "";
+    renderFriends(res.friends);
+    showToast(res.message);
+  } else {
+    showToast(res.error, true);
+  }
+}
+
+// --- Всплывающие подсказки (инвентарь и достижения) ---
+function showMcTooltip(e, item) {
+  const tip = $("mcTooltip");
+  if (!tip) return;
+  tip.innerHTML = `
+    <div class="mc-tooltip-title">${item.name}${item.count > 1 ? ` ×${item.count}` : ""}</div>
+    ${item.nbt_summary ? `<div class="mc-tooltip-ench">${item.nbt_summary}</div>` : ""}
+    <div class="mc-tooltip-sub">Нажми, чтобы выставить на рынок</div>
+  `;
+  tip.classList.add("show");
+  moveMcTooltip(e);
+}
+
+function showAchievementTooltip(e, achievement) {
+  const tip = $("mcTooltip");
+  if (!tip) return;
+  const desc =
+    achievement.desc ||
+    ACHIEVEMENT_DESCRIPTIONS[achievement.id] ||
+    "Выполни условие достижения на острове Skyblock.";
+  const statusText = achievement.claimed ? "Получено" : "Не выполнено";
+  tip.innerHTML = `
+    <div class="mc-tooltip-title">${achievement.title}</div>
+    <div class="mc-tooltip-desc">${desc}</div>
+    <div class="mc-tooltip-sub${achievement.claimed ? " ok" : ""}">
+      Награда: +${achievement.reward} монет · ${statusText}
+    </div>
+  `;
+  tip.classList.add("show");
+  moveMcTooltip(e);
+}
+
+function moveMcTooltip(e) {
+  const tip = $("mcTooltip");
+  if (!tip) return;
+  const pad = 14;
+  let x = e.clientX + pad;
+  let y = e.clientY + pad;
+  const rect = tip.getBoundingClientRect();
+  if (x + rect.width > window.innerWidth - 10) x = e.clientX - rect.width - pad;
+  if (y + rect.height > window.innerHeight - 10) y = e.clientY - rect.height - pad;
+  if (x < 10) x = 10;
+  if (y < 10) y = 10;
+  tip.style.left = `${x}px`;
+  tip.style.top = `${y}px`;
+}
+
+function hideMcTooltip() {
+  $("mcTooltip")?.classList.remove("show");
+}
+
+// --- Инвентарь Skyblock в стиле Minecraft ---
+function createMcSlotElement(item, placeholderText = "") {
+  const slot = document.createElement("div");
+  slot.className = "mc-slot";
+
+  if (!item) {
+    if (placeholderText) {
+      slot.innerHTML = `<span class="mc-armor-placeholder">${placeholderText}</span>`;
+    }
+    return slot;
+  }
+
+  slot.classList.add("has-item");
+  if (isEnchantedItem(item.id, item.damage, item.nbt_json)) {
+    slot.classList.add("enchanted");
+  }
+
+  const iconUrl = getItemIconUrl(item.id, item.damage);
+  slot.innerHTML = `
+    <img class="mc-slot-img" src="${iconUrl}" alt=""
+         onerror="this.onerror=null;this.src='${FALLBACK_ICON_SVG}';" />
+    ${item.count > 1 ? `<span class="mc-slot-count">${item.count}</span>` : ""}
+  `;
+
+  slot.addEventListener("mouseenter", (e) => showMcTooltip(e, item));
+  slot.addEventListener("mousemove", moveMcTooltip);
+  slot.addEventListener("mouseleave", hideMcTooltip);
+  slot.addEventListener("click", () => {
+    hideMcTooltip();
+    openSellModal(item);
+  });
+
+  return slot;
+}
+
+function renderMinecraftInventory(items) {
+  const armorGrid = $("mcArmorGrid");
+  const mainGrid = $("mcMainGrid");
+  const hotbarGrid = $("mcHotbarGrid");
+  if (!armorGrid || !mainGrid || !hotbarGrid) return;
+
+  const bySlot = new Map();
+  (items || []).forEach((it) => bySlot.set(Number(it.slot), it));
+
+  armorGrid.innerHTML = "";
+  const armorSlots = [
+    { slot: 103, label: "Шлем" },
+    { slot: 102, label: "Грудь" },
+    { slot: 101, label: "Ноги" },
+    { slot: 100, label: "Боты" },
+  ];
+  armorSlots.forEach((a) => {
+    armorGrid.appendChild(createMcSlotElement(bySlot.get(a.slot), a.label));
+  });
+
+  mainGrid.innerHTML = "";
+  for (let s = 9; s <= 35; s++) {
+    mainGrid.appendChild(createMcSlotElement(bySlot.get(s)));
+  }
+
+  hotbarGrid.innerHTML = "";
+  for (let s = 0; s <= 8; s++) {
+    hotbarGrid.appendChild(createMcSlotElement(bySlot.get(s)));
+  }
+}
+
+async function syncSkyblockInventory() {
+  const hint = $("invHint");
+  if (!currentConfig.game_dir) {
+    renderMinecraftInventory([]);
+    if (hint) hint.textContent = "Укажи папку с игрой во вкладке «Игра», чтобы увидеть инвентарь.";
+    return;
+  }
+
+  const worldsRes = await window.pywebview.api.list_worlds();
+  if (!worldsRes.ok) {
+    renderMinecraftInventory([]);
+    if (hint) hint.textContent = worldsRes.error;
+    return;
+  }
+
+  const worlds = worldsRes.worlds || [];
+  const sb = worlds.find((w) => w.folder === activeWorldFolder) || worlds[0];
+  if (!sb || !sb.players || !sb.players.length) {
+    activePlayerUid = null;
+    renderMinecraftInventory([]);
+    if (hint) hint.textContent = "Зайди в мир Skyblock один раз и сохрани его, чтобы появился инвентарь.";
+    return;
+  }
+
+  activeWorldFolder = sb.folder;
+  activePlayerUid = sb.default_player || sb.players[0];
+
+  const invRes = await window.pywebview.api.get_world_inventory(activeWorldFolder, activePlayerUid);
+  if (invRes.ok) {
+    renderMinecraftInventory(invRes.items || []);
+    if (hint) {
+      hint.textContent =
+        invRes.items && invRes.items.length
+          ? "Нажми на любой предмет, чтобы выставить его на рынок (игра должна быть закрыта)."
+          : "Инвентарь острова пока пуст.";
+    }
+  } else {
+    renderMinecraftInventory([]);
+    if (hint) hint.textContent = invRes.error;
+  }
+}
+
+// --- Модалка продажи на рынок ---
+function openSellModal(item) {
+  const modal = $("sellModal");
+  if (!modal) return;
+  pendingSellItem = item;
+
+  $("sellItemIcon").innerHTML = renderItemIconHtml(item.id, item.damage, item.nbt_json);
+  $("sellItemName").textContent = item.name;
+  const parts = [`В слоте: ${item.count} шт.`];
+  if (item.nbt_summary) parts.unshift(item.nbt_summary);
+  $("sellItemMeta").textContent = parts.join(" · ");
+
+  const countInput = $("sellCountInput");
+  const priceInput = $("sellPriceInput");
+  countInput.max = item.count;
+  countInput.value = item.count;
+  priceInput.value = "10";
+
+  modal.classList.add("open");
+  modal.setAttribute("aria-hidden", "false");
+  setTimeout(() => priceInput.focus(), 120);
+}
+
+function closeSellModal() {
+  const modal = $("sellModal");
+  if (!modal) return;
+  modal.classList.remove("open");
+  modal.setAttribute("aria-hidden", "true");
+  pendingSellItem = null;
+}
+
+async function handleConfirmSell() {
+  if (!pendingSellItem || !activePlayerUid) return;
+  const count = Number($("sellCountInput")?.value);
+  const price = Number($("sellPriceInput")?.value);
+
+  if (!count || count < 1 || count > pendingSellItem.count) {
+    showToast(`Укажи количество от 1 до ${pendingSellItem.count}`, true);
+    return;
+  }
+  if (!price || price <= 0) {
+    showToast("Укажи положительную цену", true);
+    return;
+  }
+
+  const btn = $("sellConfirmBtn");
+  btn.disabled = true;
+  try {
+    const res = await window.pywebview.api.market_sell_item(
+      activeWorldFolder,
+      activePlayerUid,
+      pendingSellItem.id,
+      count,
+      price,
+      pendingSellItem.damage,
+      pendingSellItem.nbt_json || ""
+    );
+    if (res.ok) {
+      closeSellModal();
+      showToast(res.message);
+      syncSkyblockInventory();
+      loadMarket();
+    } else {
+      showToast(res.error, true);
+    }
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+// --- Облачный рынок и доставка (с защитой от повторных кликов) ---
+function updateBalanceDisplays(balance) {
+  const b1 = $("gameBalance");
+  const b2 = $("marketBalance");
+  if (b1) b1.textContent = balance;
+  if (b2) b2.textContent = balance;
+}
+
+function updateDeliveryBadge(count) {
+  const badge = $("deliveryCountBadge");
+  if (!badge) return;
+  badge.textContent = String(count);
+  badge.classList.toggle("hidden", count <= 0);
+}
+
+function setDeliveryBusy(busy, message = "Выдаём предметы в мир, подожди...") {
+  isDeliveryBusy = busy;
+
+  const progressBar = $("deliveryProgressBar");
+  const progressText = $("deliveryProgressText");
+  if (progressBar) progressBar.classList.toggle("hidden", !busy);
+  if (progressText) progressText.textContent = message;
+
+  const openBtn = $("openDeliveryModalBtn");
+  if (openBtn) openBtn.disabled = busy;
+
+  const claimAllBtn = $("deliveryClaimAllBtn");
+  if (claimAllBtn) {
+    claimAllBtn.disabled = busy || !cachedDeliveries.length;
+    claimAllBtn.innerHTML = busy
+      ? `<span class="spinner"></span><span>Выдаём в мир...</span>`
+      : "Забрать всё в мир";
+  }
+
+  const crateClaimBtn = $("crateClaimAllBtn");
+  if (crateClaimBtn) {
+    crateClaimBtn.disabled = busy;
+    crateClaimBtn.innerHTML = busy
+      ? `<span class="spinner"></span><span>Выдаём в мир...</span>`
+      : "Забрать всё в мир";
+  }
+
+  document.querySelectorAll("#deliveryList button[data-claim-one='1']").forEach((btn) => {
+    btn.disabled = busy;
+  });
+}
+
+function renderDeliveryModalList() {
+  const list = $("deliveryList");
+  const claimAllBtn = $("deliveryClaimAllBtn");
+  if (!list) return;
+
+  list.innerHTML = "";
+  if (!cachedDeliveries.length) {
+    list.innerHTML = `<div class="hint">Сейчас нет предметов, ожидающих доставки.</div>`;
+    if (claimAllBtn) claimAllBtn.disabled = true;
+    return;
+  }
+  if (claimAllBtn) claimAllBtn.disabled = isDeliveryBusy;
+
+  cachedDeliveries.forEach((d) => {
+    const row = document.createElement("div");
+    row.className = "list-item";
+    row.innerHTML = `
+      <div class="list-item-main">
+        ${renderItemIconHtml(d.item_id, d.damage, d.nbt_json)}
+        <div>
+          <strong>${d.item_name}</strong> <span class="hint">×${d.count}</span>
+          ${d.nbt_summary ? `<div class="hint" style="color:#c084fc;">${d.nbt_summary}</div>` : ""}
+        </div>
+      </div>
+      <button class="btn secondary" data-claim-one="1" type="button" ${isDeliveryBusy ? "disabled" : ""}>Забрать</button>
+    `;
+
+    const btn = row.querySelector('[data-claim-one="1"]');
+    btn.onclick = async () => {
+      if (isDeliveryBusy) return;
+      setDeliveryBusy(true, `Доставляем «${d.item_name}» в мир...`);
+      btn.innerHTML = `<span class="spinner"></span>`;
+      try {
+        if (!activePlayerUid) {
+          await syncSkyblockInventory();
+        }
+        if (!activePlayerUid) {
+          showToast("Сначала зайди в мир Skyblock один раз, чтобы создался профиль", true);
+          return;
+        }
+        const claimRes = await window.pywebview.api.market_claim_delivery(
+          d.id,
+          activeWorldFolder,
+          activePlayerUid,
+          d.item_id,
+          d.count,
+          d.damage,
+          d.nbt_json || ""
+        );
+        if (claimRes.ok) {
+          showToast(claimRes.message);
+          await loadMarket();
+          await syncSkyblockInventory();
+          loadQuests();
+        } else {
+          showToast(claimRes.error, true);
+        }
+      } finally {
+        setDeliveryBusy(false);
+      }
+    };
+    list.appendChild(row);
+  });
+}
+
+function openDeliveryModal() {
+  if (isDeliveryBusy) return;
+  loadMarket();
+  const modal = $("deliveryModal");
+  if (!modal) return;
+  modal.classList.add("open");
+  modal.setAttribute("aria-hidden", "false");
+}
+
+function closeDeliveryModal() {
+  if (isDeliveryBusy) return;
+  const modal = $("deliveryModal");
+  if (!modal) return;
+  modal.classList.remove("open");
+  modal.setAttribute("aria-hidden", "true");
+}
+
+async function loadMarket() {
+  const res = await window.pywebview.api.market_status();
+  if (!res.ok) {
+    if (res.auth_required) {
+      setAuthMode("login");
+      showAuthOverlay(true);
+      return;
+    }
+    showToast(res.error, true);
+    return;
+  }
+
+  updateBalanceDisplays(res.balance);
+  cachedDeliveries = res.deliveries || [];
+  updateDeliveryBadge(cachedDeliveries.length);
+  renderDeliveryModalList();
+
+  const listingsEl = $("marketListings");
+  if (listingsEl) {
+    listingsEl.innerHTML = "";
+    const listings = res.listings || [];
+    if (!listings.length) {
+      listingsEl.innerHTML = `<div class="hint">На рынке пока нет активных лотов.</div>`;
+    } else {
+      listings.forEach((lot) => {
+        const card = document.createElement("div");
+        card.className = "market-card";
+        card.innerHTML = `
+          <div class="market-card-top">
+            ${renderItemIconHtml(lot.item_id, lot.damage, lot.nbt_json)}
+            <div>
+              <div class="market-card-title">${lot.item_name} <span class="hint">×${lot.count}</span></div>
+              <div class="market-card-seller">${lot.seller}</div>
+            </div>
+          </div>
+          ${lot.nbt_summary ? `<div class="market-card-ench">${lot.nbt_summary}</div>` : ""}
+          <div class="market-card-bottom">
+            <div class="price-tag">${renderCoinIconHtml(true)}<span>${lot.price}</span></div>
+            <button class="btn primary" type="button">Купить</button>
+          </div>
+        `;
+        card.querySelector("button").onclick = async () => {
+          const buyRes = await window.pywebview.api.market_buy_listing(lot.id);
+          if (buyRes.ok) {
+            showToast(buyRes.message);
+            loadMarket();
+          } else {
+            showToast(buyRes.error, true);
+          }
+        };
+        listingsEl.appendChild(card);
+      });
+    }
+  }
+}
+
+// --- Кейсы: анимация и выдача ---
+function mountCratePreviews() {
+  const commonEl = $("commonCratePreview");
+  const enderEl = $("enderCratePreview");
+  if (commonEl) commonEl.innerHTML = getChestSvg("common");
+  if (enderEl) enderEl.innerHTML = getChestSvg("ender");
+}
+
+function getBestRarity(drops) {
+  let best = "common";
+  for (const d of drops) {
+    if ((RARITY_ORDER[d.rarity] || 0) > (RARITY_ORDER[best] || 0)) {
+      best = d.rarity;
+    }
+  }
+  return best;
+}
+
+function revealCrateDrops(crateType, drops) {
+  clearTimeout(crateAnimTimer);
+  crateAnimTimer = null;
+  pendingCrateDrops = null;
+
+  const stage = $("crateStage");
+  const list = $("crateDropsList");
+  const title = $("crateModalTitle");
+  const actions = $("crateModalActions");
+
+  if (stage) {
+    stage.classList.remove("is-shaking");
+    stage.classList.add("is-opened", "compact");
+  }
+  if (title) {
+    title.textContent = crateType === "ender" ? "Эндер-сундук открыт!" : "Обычный сундук открыт!";
+  }
+  if (actions) actions.style.visibility = "visible";
+
+  if (!list) return;
+  list.innerHTML = "";
+  drops.forEach((d, idx) => {
+    const card = document.createElement("div");
+    card.className = `drop-item rarity-${d.rarity}`;
+    card.style.animationDelay = `${idx * 70}ms`;
+    card.innerHTML = `
+      ${renderItemIconHtml(d.item_id, d.damage || 0, d.nbt_json)}
+      <div class="drop-info">
+        <div class="drop-rarity">${RARITY_LABELS[d.rarity] || d.rarity}</div>
+        <div><strong>${d.name}</strong> <span class="hint">×${d.count}</span></div>
+      </div>
+    `;
+    list.appendChild(card);
+  });
+}
+
+function openCrateResultModal(crateType, drops) {
+  const modal = $("crateModal");
+  const stage = $("crateStage");
+  const modelWrap = $("crateModalModel");
+  const list = $("crateDropsList");
+  const title = $("crateModalTitle");
+  const actions = $("crateModalActions");
+  if (!modal || !list) return;
+
+  clearTimeout(crateAnimTimer);
+  pendingCrateDrops = { crateType, drops };
+
+  const bestRarity = getBestRarity(drops);
+  title.textContent = crateType === "ender" ? "Открываем Эндер-сундук..." : "Открываем сундук...";
+  list.innerHTML = "";
+  if (actions) actions.style.visibility = "hidden";
+
+  if (modelWrap) modelWrap.innerHTML = getChestSvg(crateType);
+  if (stage) {
+    stage.className = `crate-stage rarity-${bestRarity}`;
+    void stage.offsetWidth;
+    stage.classList.add("is-shaking");
+  }
+
+  modal.classList.add("open");
+  modal.setAttribute("aria-hidden", "false");
+
+  crateAnimTimer = setTimeout(() => {
+    revealCrateDrops(crateType, drops);
+  }, 880);
+}
+
+function closeCrateModal() {
+  if (isDeliveryBusy) return;
+  clearTimeout(crateAnimTimer);
+  crateAnimTimer = null;
+  pendingCrateDrops = null;
+  const modal = $("crateModal");
+  if (!modal) return;
+  modal.classList.remove("open");
+  modal.setAttribute("aria-hidden", "true");
+}
+
+async function handleOpenCrate(crateType, btnEl) {
+  if (btnEl) btnEl.disabled = true;
+  try {
+    const res = await window.pywebview.api.market_open_crate(crateType);
+    if (!res.ok) {
+      showToast(res.error, true);
+      return;
+    }
+    updateBalanceDisplays(res.balance);
+    openCrateResultModal(crateType, res.drops || []);
+    loadMarket();
+  } finally {
+    if (btnEl) btnEl.disabled = false;
+  }
+}
+
+async function handleClaimAllDeliveries() {
+  if (isDeliveryBusy) return;
+  setDeliveryBusy(true, "Доставляем все предметы в мир, подожди...");
+  try {
+    if (!activePlayerUid) {
+      await syncSkyblockInventory();
+    }
+    if (!activePlayerUid) {
+      showToast("Сначала зайди в мир Skyblock один раз, чтобы создался профиль", true);
+      return;
+    }
+    const res = await window.pywebview.api.market_claim_all_deliveries(activeWorldFolder, activePlayerUid);
+    if (res.ok) {
+      showToast(res.message);
+      setDeliveryBusy(false);
+      closeCrateModal();
+      closeDeliveryModal();
+      await loadMarket();
+      await syncSkyblockInventory();
+      loadQuests();
+    } else {
+      showToast(res.error, true);
+      await loadMarket();
+      await syncSkyblockInventory();
+    }
+  } finally {
+    setDeliveryBusy(false);
+  }
+}
+
+// --- Защищённый сброс острова ---
+function openResetModal() {
+  const modal = $("resetModal");
+  const input = $("resetConfirmInput");
+  const btn = $("resetConfirmBtn");
+  if (!modal || !input || !btn) return;
+  input.value = "";
+  btn.disabled = true;
+  modal.classList.add("open");
+  modal.setAttribute("aria-hidden", "false");
+  setTimeout(() => input.focus(), 120);
+}
+
+function closeResetModal() {
+  const modal = $("resetModal");
+  if (!modal) return;
+  modal.classList.remove("open");
+  modal.setAttribute("aria-hidden", "true");
+}
+
+async function handleConfirmResetIsland() {
+  const btn = $("resetConfirmBtn");
+  btn.disabled = true;
+  try {
+    const res = await window.pywebview.api.reset_skyblock_world();
+    if (res.ok) {
+      closeResetModal();
+      showToast("Остров пересоздан из чистого шаблона");
+      await syncSkyblockInventory();
+      loadQuests();
+      autoSyncWorldProgress(true);
+    } else {
+      showToast(res.error || "Не удалось пересоздать остров", true);
+    }
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+// --- Статус RadminVPN ---
+async function updateRadminPill() {
+  const pill = $("radminPill");
+  if (!pill) return;
+  try {
+    const res = await window.pywebview.api.get_radmin_status();
+    if (res.connected) {
+      pill.textContent = `RadminVPN: ${res.ip}`;
+      pill.classList.add("ok");
+    } else if (res.running) {
+      pill.textContent = "RadminVPN: нет сети";
+      pill.classList.remove("ok");
+    } else {
+      pill.textContent = "RadminVPN: выкл. (нажми)";
+      pill.classList.remove("ok");
+    }
+  } catch {
+    // игнорируем временные ошибки
+  }
+}
+
+// --- Автообновление лаунчера с GitHub ---
+async function checkAppUpdate(showUpToDateToast = false) {
+  if (typeof window.pywebview?.api?.check_update !== "function") return;
+  try {
+    const res = await window.pywebview.api.check_update();
+    if (!res) return;
+
+    const verEl = $("appVersionText");
+    if (verEl && res.local_version) {
+      verEl.textContent = `v${res.local_version}`;
+    }
+
+    const btn = $("updateAppBtn");
+    if (btn && res.ok && res.update_available) {
+      btn.textContent = `Обновить до v${res.remote_version}`;
+      btn.title = res.changelog
+        ? `Что нового в v${res.remote_version}: ${res.changelog}`
+        : `Доступна версия v${res.remote_version}`;
+      btn.classList.remove("hidden");
+    } else if (btn) {
+      btn.classList.add("hidden");
+      if (showUpToDateToast && res.ok) {
+        showToast(`Установлена последняя версия v${res.local_version}`);
+      }
+    }
+  } catch {
+    // не мешаем работе лаунчера при отсутствии сети
+  }
+}
+
+async function handleApplyUpdate() {
+  if (isUpdatingApp) return;
+  if (typeof window.pywebview?.api?.apply_update !== "function") return;
+  isUpdatingApp = true;
+
+  const btn = $("updateAppBtn");
+  const prevText = btn ? btn.textContent : "";
+  if (btn) {
+    btn.disabled = true;
+    btn.innerHTML = `<span class="spinner"></span><span>Обновление...</span>`;
+  }
+
+  try {
+    const res = await window.pywebview.api.apply_update();
+    if (res && res.ok) {
+      showToast(res.message || "Обновление установлено! Перезапуск...");
+    } else {
+      showToast(res?.error || "Не удалось обновить лаунчер", true);
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = prevText;
+      }
+      isUpdatingApp = false;
+    }
+  } catch (err) {
+    showToast(`Ошибка обновления: ${err}`, true);
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = prevText;
+    }
+    isUpdatingApp = false;
+  }
+}
+
+// --- События ---
+function bindEvents() {
+  setupTabs();
+  initStatIcons();
+  initCoinIcons();
+  mountCratePreviews();
+
+  $("syncStatsBtn")?.addEventListener("click", handleSyncStats);
+  $("chooseDirBtn")?.addEventListener("click", handleChooseGameDir);
+  $("launchBtn")?.addEventListener("click", handleLaunchGame);
+  $("addFriendBtn")?.addEventListener("click", handleAddFriend);
+  $("updateAppBtn")?.addEventListener("click", handleApplyUpdate);
+
+  // Авторизация
+  $("logoutBtn")?.addEventListener("click", handleLogout);
+  $("authForm")?.addEventListener("submit", handleAuthSubmit);
+  document.querySelectorAll(".auth-tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => setAuthMode(btn.dataset.authMode));
+  });
+
+  // Скины
+  $("openSkinModalBtn")?.addEventListener("click", openSkinModal);
+  $("skinModalClose")?.addEventListener("click", closeSkinModal);
+  $("skinModalDoneBtn")?.addEventListener("click", closeSkinModal);
+  $("uploadSkinBtn")?.addEventListener("click", handleUploadSkin);
+  $("skinModal")?.addEventListener("click", (e) => {
+    if (e.target.id === "skinModal") closeSkinModal();
+  });
+
+  $("refreshMarketBtn")?.addEventListener("click", () => {
+    loadMarket();
+    syncSkyblockInventory();
+  });
+  $("refreshInvBtn")?.addEventListener("click", syncSkyblockInventory);
+
+  const radminPill = $("radminPill");
+  if (radminPill) {
+    radminPill.style.cursor = "pointer";
+    radminPill.addEventListener("click", async () => {
+      const res = await window.pywebview.api.start_radmin();
+      if (res.error) showToast(res.error, true);
+      else if (res.message) showToast(res.message);
+      updateRadminPill();
+    });
+  }
+
+  // Доставка
+  $("openDeliveryModalBtn")?.addEventListener("click", openDeliveryModal);
+  $("deliveryModalClose")?.addEventListener("click", closeDeliveryModal);
+  $("deliveryCloseBtn")?.addEventListener("click", closeDeliveryModal);
+  $("deliveryClaimAllBtn")?.addEventListener("click", handleClaimAllDeliveries);
+  $("deliveryModal")?.addEventListener("click", (e) => {
+    if (e.target.id === "deliveryModal") closeDeliveryModal();
+  });
+
+  // Квесты
+  $("openQuestsModalBtn")?.addEventListener("click", openQuestsModal);
+  $("questsModalClose")?.addEventListener("click", closeQuestsModal);
+  $("questsCloseBtn")?.addEventListener("click", closeQuestsModal);
+  $("questsRefreshBtn")?.addEventListener("click", () => loadQuests(true));
+  $("questsModal")?.addEventListener("click", (e) => {
+    if (e.target.id === "questsModal") closeQuestsModal();
+  });
+
+  // Достижения
+  $("openAchievementsTile")?.addEventListener("click", openAchievementsModal);
+  $("achievementsModalClose")?.addEventListener("click", closeAchievementsModal);
+  $("achievementsCloseBtn")?.addEventListener("click", closeAchievementsModal);
+  $("achievementsModal")?.addEventListener("click", (e) => {
+    if (e.target.id === "achievementsModal") closeAchievementsModal();
+  });
+
+  // Модалка продажи
+  $("sellModalClose")?.addEventListener("click", closeSellModal);
+  $("sellCancelBtn")?.addEventListener("click", closeSellModal);
+  $("sellConfirmBtn")?.addEventListener("click", handleConfirmSell);
+  $("sellCountMaxBtn")?.addEventListener("click", () => {
+    if (pendingSellItem) $("sellCountInput").value = pendingSellItem.count;
+  });
+  $("sellModal")?.addEventListener("click", (e) => {
+    if (e.target.id === "sellModal") closeSellModal();
+  });
+
+  // Кейсы
+  const openCommonBtn = $("openCommonCrateBtn");
+  if (openCommonBtn) {
+    openCommonBtn.addEventListener("click", () => handleOpenCrate("common", openCommonBtn));
+  }
+  const openEnderBtn = $("openEnderCrateBtn");
+  if (openEnderBtn) {
+    openEnderBtn.addEventListener("click", () => handleOpenCrate("ender", openEnderBtn));
+  }
+  $("crateStage")?.addEventListener("click", () => {
+    if (pendingCrateDrops) {
+      revealCrateDrops(pendingCrateDrops.crateType, pendingCrateDrops.drops);
+    }
+  });
+  $("crateClaimAllBtn")?.addEventListener("click", handleClaimAllDeliveries);
+  $("crateKeepBtn")?.addEventListener("click", () => {
+    closeCrateModal();
+    loadMarket();
+  });
+  $("crateModalClose")?.addEventListener("click", closeCrateModal);
+  $("crateModal")?.addEventListener("click", (e) => {
+    if (e.target.id === "crateModal") closeCrateModal();
+  });
+
+  // Защищённый сброс острова
+  $("openResetModalBtn")?.addEventListener("click", openResetModal);
+  $("resetModalClose")?.addEventListener("click", closeResetModal);
+  $("resetCancelBtn")?.addEventListener("click", closeResetModal);
+  $("resetModal")?.addEventListener("click", (e) => {
+    if (e.target.id === "resetModal") closeResetModal();
+  });
+  $("resetConfirmInput")?.addEventListener("input", (e) => {
+    const ok = e.target.value.trim().toUpperCase() === "СБРОС";
+    $("resetConfirmBtn").disabled = !ok;
+  });
+  $("resetConfirmBtn")?.addEventListener("click", handleConfirmResetIsland);
+
+  // Мгновенная проверка сохранения мира при возврате в окно лаунчера
+  window.addEventListener("focus", () => {
+    autoSyncWorldProgress(false);
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    if ($("skinModal")?.classList.contains("open")) closeSkinModal();
+    if ($("sellModal")?.classList.contains("open")) closeSellModal();
+    if ($("crateModal")?.classList.contains("open")) closeCrateModal();
+    if ($("deliveryModal")?.classList.contains("open")) closeDeliveryModal();
+    if ($("questsModal")?.classList.contains("open")) closeQuestsModal();
+    if ($("achievementsModal")?.classList.contains("open")) closeAchievementsModal();
+    if ($("resetModal")?.classList.contains("open")) closeResetModal();
+  });
+}
+
+let initialized = false;
+async function initApp() {
+  if (initialized) return;
+  initialized = true;
+  bindEvents();
+  await loadConfig();
+  checkAppUpdate(false);
+
+  const authRes = await window.pywebview.api.auth_check();
+  if (!authRes.logged_in) {
+    setAuthMode("login");
+    showAuthOverlay(true);
+    await Promise.all([loadSkins(), updateRadminPill()]);
+  } else {
+    await loadConfig();
+    await Promise.all([loadSkins(), loadMarket(), syncSkyblockInventory(), updateRadminPill(), loadStats()]);
+    await loadQuests();
+    await autoSyncWorldProgress(false);
+  }
+
+  setInterval(updateRadminPill, 5000);
+  setInterval(() => autoSyncWorldProgress(false), 4000);
+}
+
+window.addEventListener("pywebviewready", initApp);
+if (window.pywebview?.api) {
+  initApp();
+}
+
+// --- Статистика, достижения и автосинхронизация ---
+function initStatIcons() {
+  const map = {
+    statIconDays: `${TEX_BASE}items/clock_00.png`,
+    statIconXp: `${TEX_BASE}items/experience_bottle.png`,
+    statIconBlocks: `${TEX_BASE}blocks/cobblestone.png`,
+    statIconAchievements: `${TEX_BASE}items/nether_star.png`,
+    statIconTotal: SUNFLOWER_URL,
+  };
+  Object.entries(map).forEach(([id, url]) => {
+    const host = $(id);
+    if (!host) return;
+    host.innerHTML = `<img src="${url}" alt="" onerror="this.onerror=null;this.src='${SUNFLOWER_FALLBACK}';" />`;
+  });
+}
+
+function renderStats(stats) {
+  if (!stats) return;
+  const set = (id, val) => {
+    const el = $(id);
+    if (el) el.textContent = String(val ?? 0);
+  };
+  set("statEarnedDays", stats.earned_days);
+  set("statEarnedXp", stats.earned_xp);
+  set("statEarnedBlocks", stats.earned_blocks);
+  set("statEarnedAchievements", stats.earned_achievements);
+  set("statEarnedTotal", stats.total_earned);
+
+  const achProg = $("statAchievementsProgress");
+  if (achProg) {
+    achProg.textContent = `${stats.claimed_achievements_count ?? 0} / ${stats.total_achievements_count ?? 0}`;
+  }
+
+  if (Array.isArray(stats.achievements)) {
+    cachedAchievements = stats.achievements;
+    if ($("achievementsModal")?.classList.contains("open")) {
+      renderAchievementsModal();
+    }
+  }
+}
+
+async function loadStats() {
+  const res = await window.pywebview.api.get_stats();
+  if (res && res.ok) {
+    renderStats(res.stats);
+  }
+}
+
+async function autoSyncWorldProgress(force = false) {
+  if (isAutoSyncBusy || isDeliveryBusy || isQuestBusy) return null;
+  if (!currentConfig.username || !currentConfig.game_dir) return null;
+  if ($("authOverlay")?.classList.contains("open")) return null;
+  if (typeof window.pywebview?.api?.poll_world_sync !== "function") return null;
+
+  isAutoSyncBusy = true;
+  try {
+    const res = await window.pywebview.api.poll_world_sync(
+      activeWorldFolder,
+      activePlayerUid,
+      force
+    );
+    if (res && res.ok && res.changed) {
+      if (res.balance !== undefined && res.balance !== null) {
+        updateBalanceDisplays(res.balance);
+      }
+      if (res.stats) {
+        renderStats(res.stats);
+      }
+      await syncSkyblockInventory();
+      await loadQuests();
+      if (!force && res.gained && Number(res.gained.total || 0) > 0 && res.message) {
+        showToast(res.message);
+      }
+    }
+    return res;
+  } catch {
+    return null;
+  } finally {
+    isAutoSyncBusy = false;
+  }
+}
+
+async function handleSyncStats() {
+  const btn = $("syncStatsBtn");
+  if (btn) btn.disabled = true;
+  try {
+    if (!activePlayerUid) {
+      await syncSkyblockInventory();
+    }
+    let res = null;
+    if (typeof window.pywebview?.api?.poll_world_sync === "function") {
+      res = await autoSyncWorldProgress(true);
+    } else {
+      res = await window.pywebview.api.sync_stats(activeWorldFolder, activePlayerUid);
+      if (res && res.ok) {
+        updateBalanceDisplays(res.balance);
+        renderStats(res.stats);
+      }
+    }
+    if (res && res.ok && res.message) {
+      showToast(res.message);
+    } else if (res?.error) {
+      showToast(res.error, true);
+    }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+// --- Бесконечные квесты ---
+function updateQuestsBadge(quests) {
+  const badge = $("questsReadyBadge");
+  if (!badge) return;
+  const readyCount = (quests || []).filter((q) => q.can_complete).length;
+  badge.textContent = String(readyCount);
+  badge.classList.toggle("hidden", readyCount <= 0);
+}
+
+function renderQuestsModal() {
+  const list = $("questsList");
+  if (!list) return;
+  list.innerHTML = "";
+
+  if (!cachedQuests.length) {
+    list.innerHTML = `<div class="hint">Квесты загружаются...</div>`;
+    return;
+  }
+
+  cachedQuests.forEach((q) => {
+    const card = document.createElement("div");
+    card.className = `quest-card diff-${q.difficulty}${q.can_complete ? " ready" : ""}`;
+
+    const rewardHtml =
+      q.reward_type === "common_crate"
+        ? `<div class="quest-reward crate">Обычный сундук</div>`
+        : `<div class="quest-reward">${renderCoinIconHtml(true)}<span>+${q.reward_coins}</span></div>`;
+
+    const btnText = q.reward_type === "common_crate" ? "Сдать и открыть" : "Сдать";
+
+    card.innerHTML = `
+      <div class="quest-main">
+        ${renderItemIconHtml(q.item_id, q.damage || 0)}
+        <div class="quest-info">
+          <div class="quest-head-row">
+            <span class="quest-diff diff-${q.difficulty}">${QUEST_DIFF_LABELS[q.difficulty] || q.difficulty}</span>
+            <strong>${q.title}</strong>
+          </div>
+          <div class="hint">${q.item_name} ×${q.count}</div>
+          <div class="quest-progress${q.can_complete ? " ok" : ""}">
+            В инвентаре: ${q.have_count} / ${q.count}
+          </div>
+        </div>
+      </div>
+      <div class="quest-side">
+        ${rewardHtml}
+        <button class="btn ${q.can_complete ? "primary" : "secondary"}" data-complete-quest="1" type="button" ${
+          !q.can_complete || isQuestBusy ? "disabled" : ""
+        }>
+          ${btnText}
+        </button>
+      </div>
+    `;
+
+    const btn = card.querySelector('[data-complete-quest="1"]');
+    btn.onclick = () => handleCompleteQuest(q, btn);
+    list.appendChild(card);
+  });
+}
+
+async function loadQuests(showError = false) {
+  if (!activePlayerUid && currentConfig.game_dir) {
+    await syncSkyblockInventory();
+  }
+  const res = await window.pywebview.api.get_quests(activeWorldFolder, activePlayerUid);
+  if (res && res.ok) {
+    cachedQuests = res.quests || [];
+    updateQuestsBadge(cachedQuests);
+    renderQuestsModal();
+  } else if (showError && res?.error) {
+    showToast(res.error, true);
+  }
+}
+
+function openQuestsModal() {
+  const modal = $("questsModal");
+  if (!modal) return;
+  renderQuestsModal();
+  modal.classList.add("open");
+  modal.setAttribute("aria-hidden", "false");
+  loadQuests(true);
+}
+
+function closeQuestsModal() {
+  if (isQuestBusy) return;
+  const modal = $("questsModal");
+  if (!modal) return;
+  modal.classList.remove("open");
+  modal.setAttribute("aria-hidden", "true");
+}
+
+async function handleCompleteQuest(quest, btnEl) {
+  if (isQuestBusy) return;
+  isQuestBusy = true;
+  document.querySelectorAll('#questsList button[data-complete-quest="1"]').forEach((b) => {
+    b.disabled = true;
+  });
+  if (btnEl) btnEl.innerHTML = `<span class="spinner"></span>`;
+
+  try {
+    if (!activePlayerUid) {
+      await syncSkyblockInventory();
+    }
+    const res = await window.pywebview.api.complete_quest(
+      quest.slot,
+      quest.id,
+      activeWorldFolder,
+      activePlayerUid
+    );
+
+    if (!res || !res.ok) {
+      showToast(res?.error || "Не удалось сдать квест", true);
+      await loadQuests();
+      return;
+    }
+
+    if (res.balance !== undefined && res.balance !== null) {
+      updateBalanceDisplays(res.balance);
+    }
+    cachedQuests = res.quests || [];
+    updateQuestsBadge(cachedQuests);
+    await syncSkyblockInventory();
+
+    if (res.reward_type === "common_crate" && Array.isArray(res.drops) && res.drops.length) {
+      isQuestBusy = false;
+      closeQuestsModal();
+      openCrateResultModal(res.crate_type || "common", res.drops);
+      loadMarket();
+    } else {
+      showToast(res.message);
+    }
+  } finally {
+    isQuestBusy = false;
+    renderQuestsModal();
+  }
+}
+
+// --- Модалка достижений ---
+function renderAchievementsModal() {
+  const list = $("achievementsList");
+  const sub = $("achievementsModalSubtitle");
+  if (!list) return;
+  list.innerHTML = "";
+
+  if (!cachedAchievements.length) {
+    list.innerHTML = `<div class="hint">Список достижений пока пуст. Убедись, что воркер обновлён, и нажми «Забрать награды».</div>`;
+    return;
+  }
+
+  const doneCount = cachedAchievements.filter((a) => a.claimed).length;
+  if (sub) {
+    sub.textContent = `Открыто ${doneCount} из ${cachedAchievements.length}. Наведи на достижение, чтобы увидеть условие выполнения (учитывается инвентарь, сундук Края и блоки на острове).`;
+  }
+
+  // Сначала показываем невыполненные (к чему стремиться), потом уже полученные
+  const sorted = [...cachedAchievements].sort((a, b) => Number(a.claimed) - Number(b.claimed));
+
+  sorted.forEach((a) => {
+    const row = document.createElement("div");
+    row.className = `achievement-row${a.claimed ? " claimed" : ""}`;
+    row.innerHTML = `
+      <div class="achievement-info">
+        <div class="achievement-title">${a.title}</div>
+        <div class="achievement-status">${a.claimed ? "Получено" : "Не выполнено"}</div>
+      </div>
+      <div class="achievement-reward">
+        ${renderCoinIconHtml(true)}
+        <span>+${a.reward}</span>
+      </div>
+    `;
+    row.addEventListener("mouseenter", (e) => showAchievementTooltip(e, a));
+    row.addEventListener("mousemove", moveMcTooltip);
+    row.addEventListener("mouseleave", hideMcTooltip);
+    list.appendChild(row);
+  });
+}
+
+function openAchievementsModal() {
+  const modal = $("achievementsModal");
+  if (!modal) return;
+  renderAchievementsModal();
+  modal.classList.add("open");
+  modal.setAttribute("aria-hidden", "false");
+  autoSyncWorldProgress(false);
+  loadStats();
+}
+
+function closeAchievementsModal() {
+  hideMcTooltip();
+  const modal = $("achievementsModal");
+  if (!modal) return;
+  modal.classList.remove("open");
+  modal.setAttribute("aria-hidden", "true");
+}

@@ -1,0 +1,9 @@
+launcher_config.json
+skins/
+backups/
+dist/
+__pycache__/
+*.pyc
+.idea/
+.venv/
+venv/
