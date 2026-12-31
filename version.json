@@ -1,6 +1,5 @@
-@'
 {
-  "version": "1.0.01",
+  "version": "1.0.1",
   "changelog": "Улучшена стабильность подключения к рынку и порядок выдачи доставки"
 }
-'@ | Set-Content -Path version.json -Encoding UTF8
+
