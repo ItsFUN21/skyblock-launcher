@@ -114,7 +114,8 @@ class LauncherAPI:
         self._delivery_lock = threading.Lock()
         self._http = _create_http_session()
         self._last_synced_save_sig: dict[tuple[str, str], tuple[int, int]] = {}
-        self._game_session_mode: str | None = None  # "host" | "join" | None
+        self._game_session_mode: str | None = None
+        self._game_proc = None  # "host" | "join" | None
         self._radmin_autostart_attempted = False
         self._heartbeat_stop = threading.Event()
         self._hb_thread = threading.Thread(target=self._heartbeat_loop, daemon=True)
@@ -773,13 +774,16 @@ class LauncherAPI:
         return self._find_game_exe(game_dir_str) is not None
 
     def _is_game_running(self) -> bool:
+        if self._game_proc is not None:
+            if self._game_proc.poll() is None:
+                return True
+            self._game_proc = None
         try:
             out = subprocess.check_output(
                 ["tasklist", "/FI", "IMAGENAME eq Minecraft.Client.exe", "/NH"],
-                text=True,
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
-            return "Minecraft.Client.exe" in out
+            return b"minecraft.client.exe" in out.lower()
         except Exception:
             return False
 
@@ -1031,7 +1035,7 @@ class LauncherAPI:
             cmd.extend(extra_args)
 
         try:
-            subprocess.Popen(cmd, cwd=str(exe_path.parent), env=env)
+            self._game_proc = subprocess.Popen(cmd, cwd=str(exe_path.parent), env=env)
             return {"ok": True, "message": f"Запуск Minecraft как {username}..."}
         except Exception as exc:
             return {"ok": False, "error": f"Ошибка запуска: {exc}"}
