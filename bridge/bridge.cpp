@@ -417,6 +417,8 @@ static bool PatchVtableSlot(uintptr_t vtableRva, size_t slot, void* newFn, void*
     return true;
 }
 
+static bool PatchSpawnCall();
+
 static DWORD WINAPI BridgeInitThread(LPVOID) {
     g_base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
 
