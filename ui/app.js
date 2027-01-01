@@ -6,11 +6,22 @@ let activePlayerUid = null;
 let cachedDeliveries = [];
 let cachedQuests = [];
 let cachedAchievements = [];
+let cachedNetworkPlayers = [];
+let cachedNetworkFriends = [];
+let cachedGifts = [];
+let activeProfileUsername = "";
+let activeProfileData = null;
+let prevFriendsInWorld = new Set();
+let hasLoadedFriendsOnce = false;
+let prevPendingGiftsCount = null;
 let loadedSkins = [];
 let isDeliveryBusy = false;
 let isQuestBusy = false;
 let isAutoSyncBusy = false;
 let isUpdatingApp = false;
+let isProfileActionBusy = false;
+let isGiftOpenBusy = false;
+let radminNetworkInfo = { name: "skyblock_legacy", password: "sky12345678" };
 let appUpdateInfo = {
   localVersion: "",
   localChangelog: "",
@@ -35,6 +46,12 @@ const QUEST_DIFF_LABELS = {
   easy: "Лёгкий",
   medium: "Средний",
   hard: "Сложный",
+};
+const PRESENCE_LABELS = {
+  in_world: "В своём мире",
+  in_friend_world: "В мире друга",
+  online: "В лаунчере",
+  offline: "Не в сети",
 };
 
 const ACHIEVEMENT_DESCRIPTIONS = {
@@ -268,6 +285,21 @@ function initCoinIcons() {
   });
 }
 
+function formatEventTime(iso) {
+  if (!iso) return "";
+  try {
+    const d = new Date(iso);
+    return d.toLocaleString("ru-RU", {
+      day: "2-digit",
+      month: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch {
+    return "";
+  }
+}
+
 // --- Авторизация и регистрация ---
 function setAuthMode(mode) {
   authMode = mode;
@@ -329,10 +361,20 @@ async function handleAuthSubmit(e) {
 
     $("authPasswordInput").value = "";
     $("authPasswordConfirmInput").value = "";
+    hasLoadedFriendsOnce = false;
+    prevFriendsInWorld = new Set();
+    prevPendingGiftsCount = null;
     showAuthOverlay(false);
     showToast(res.message);
     await loadConfig();
-    await Promise.all([loadSkins(), loadMarket(), syncSkyblockInventory(), loadStats()]);
+    await Promise.all([
+      loadSkins(),
+      loadMarket(),
+      syncSkyblockInventory(),
+      loadStats(),
+      sendHeartbeatAndRefresh(),
+      loadSocialTab(),
+    ]);
     await loadQuests();
     await autoSyncWorldProgress(false);
   } finally {
@@ -347,11 +389,19 @@ async function handleLogout() {
     cachedDeliveries = [];
     cachedQuests = [];
     cachedAchievements = [];
+    cachedNetworkPlayers = [];
+    cachedNetworkFriends = [];
+    cachedGifts = [];
+    hasLoadedFriendsOnce = false;
+    prevFriendsInWorld = new Set();
+    prevPendingGiftsCount = null;
     const accEl = $("accountUsername");
     if (accEl) accEl.textContent = "—";
     updateBalanceDisplays("—");
     updateDeliveryBadge(0);
+    updateGiftsBadge(0);
     updateQuestsBadge([]);
+    renderFriends([]);
     setAuthMode("login");
     showAuthOverlay(true);
     showToast(res.message);
@@ -385,21 +435,16 @@ function createSkinBodyCanvas(dataUrl, scale = 6) {
       ctx.restore();
     };
 
-    // Голова + второй слой шлема
     drawPart(8, 8, 8, 8, 4, 0);
     drawPart(40, 8, 8, 8, 4, 0);
-    // Торс
     drawPart(20, 20, 8, 12, 4, 8);
-    // Правая и левая руки
     drawPart(44, 20, 4, 12, 0, 8);
     if (is64) drawPart(36, 52, 4, 12, 12, 8);
     else drawMirrored(44, 20, 4, 12, 12, 8);
-    // Правая и левая ноги
     drawPart(4, 20, 4, 12, 4, 20);
     if (is64) drawPart(20, 52, 4, 12, 8, 20);
     else drawMirrored(4, 20, 4, 12, 8, 20);
 
-    // Вторые слои для скинов 64×64
     if (is64) {
       drawPart(20, 36, 8, 12, 4, 8);
       drawPart(44, 36, 4, 12, 0, 8);
@@ -636,7 +681,7 @@ function showToast(message, isError = false) {
   toastTimer = setTimeout(() => {
     toast.style.opacity = "0";
     toast.style.transform = "translateY(8px)";
-  }, 3000);
+  }, 3200);
 }
 
 // --- Вкладки ---
@@ -656,6 +701,8 @@ function setupTabs() {
       } else if (target === "game") {
         loadMarket();
         loadQuests();
+        loadNetworkPlayers(false);
+        loadSocialTab();
         autoSyncWorldProgress(false);
       }
     });
@@ -667,6 +714,11 @@ function applyConfigToUI(res) {
   const cfg = res?.config ? { ...res.config, ...res } : res || {};
   currentConfig = cfg;
   activeWorldFolder = cfg.skyblock_world || "SkyblockIsland";
+
+  if (cfg.radmin_network) {
+    radminNetworkInfo = cfg.radmin_network;
+    updateRadminNetworkBanner();
+  }
 
   const gameDir = (cfg.game_dir || "").trim();
   const dirText = $("gameDirText");
@@ -690,9 +742,21 @@ function applyConfigToUI(res) {
   if (accEl) accEl.textContent = cfg.username || "—";
 
   renderMainSkinPreview();
+}
 
-  if (Array.isArray(cfg.friends)) {
-    renderFriends(cfg.friends);
+function updateRadminNetworkBanner() {
+  const nameEl = $("radminNetName");
+  const passEl = $("radminNetPass");
+  if (nameEl && radminNetworkInfo?.name) nameEl.textContent = radminNetworkInfo.name;
+  if (passEl && radminNetworkInfo?.password) passEl.textContent = radminNetworkInfo.password;
+}
+
+async function copyText(text, label) {
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast(`${label} скопировано`);
+  } catch {
+    showToast(`Не удалось скопировать`, true);
   }
 }
 
@@ -722,79 +786,509 @@ async function handleLaunchGame() {
   const res = await window.pywebview.api.launch_game();
   if (res && res.ok) {
     showToast(res.message || "Игра запускается...");
+    setTimeout(() => sendHeartbeatAndRefresh(),
+      loadSocialTab(), 3500);
   } else {
     showToast(res?.error || "Не удалось запустить игру", true);
   }
 }
 
-// --- Друзья ---
+// --- Друзья, присутствие и игроки сети ---
+async function joinNetworkFriend(player) {
+  if (!player?.can_join || !player?.radmin_ip) {
+    showToast("Друг сейчас не в своём мире", true);
+    return;
+  }
+  const port = Number(player.host_port || 25565);
+  const target = port !== 25565 ? `${player.radmin_ip}:${port}` : player.radmin_ip;
+  const res = await window.pywebview.api.join_friend(target, player.username);
+  if (res && res.ok) {
+    showToast(res.message);
+    setTimeout(() => sendHeartbeatAndRefresh(),
+      loadSocialTab(), 3500);
+  } else {
+    showToast(res?.error || "Не удалось подключиться", true);
+  }
+}
+
 function renderFriends(friends) {
   const list = $("friendsList");
   if (!list) return;
   list.innerHTML = "";
 
-  if (!friends.length) {
-    list.innerHTML = `<div class="hint">Список друзей пуст.</div>`;
+  if (!friends || !friends.length) {
+    list.innerHTML = `<div class="hint">Список друзей пуст. Нажми «+ Игроки сети», чтобы добавить друзей.</div>`;
     return;
   }
 
-  friends.forEach((f, idx) => {
+  friends.forEach((f) => {
+    const status = f.status || "offline";
+    const statusLabel = PRESENCE_LABELS[status] || "Не в сети";
+    const canJoin = Boolean(f.can_join && f.radmin_ip);
     const row = document.createElement("div");
     row.className = "list-item";
     row.innerHTML = `
       <div>
-        <strong>${f.name}</strong>
-        <div class="hint">${f.ip}</div>
+        <div class="friend-name-row">
+          <span class="status-dot ${escapeHtml(status)}"></span>
+          <strong>${escapeHtml(f.username)}</strong>
+        </div>
+        <div class="friend-status-text ${escapeHtml(status)}">${escapeHtml(statusLabel)}</div>
       </div>
       <div class="actions">
-        <button class="btn" data-join="1" type="button">Подключиться</button>
-        <button class="btn secondary" data-copy="1" type="button">Копировать IP</button>
-        <button class="btn danger" data-remove="1" type="button">×</button>
+        <button class="btn ${canJoin ? "primary" : "secondary"} btn-sm" data-join="1" type="button"
+          ${canJoin ? "" : "disabled"}
+          title="${canJoin ? "Подключиться к миру друга" : "Подключение доступно только когда друг в своём мире"}">
+          Подключиться
+        </button>
+        <button class="btn secondary btn-sm" data-profile="1" type="button">Профиль</button>
+        <button class="btn danger btn-sm" data-remove="1" type="button" title="Удалить из друзей">×</button>
       </div>
     `;
-    row.querySelector('[data-join="1"]').onclick = async () => {
-      const res = await window.pywebview.api.join_friend(f.ip, f.name);
+
+    row.querySelector('[data-join="1"]').onclick = () => joinNetworkFriend(f);
+    row.querySelector('[data-profile="1"]').onclick = () => openProfileModal(f.username);
+    row.querySelector('[data-remove="1"]').onclick = async () => {
+      const res = await window.pywebview.api.remove_network_friend(f.username);
       if (res && res.ok) {
         showToast(res.message);
+        await loadNetworkPlayers(false);
       } else {
-        showToast(res?.error || "Не удалось подключиться", true);
-      }
-    };
-    row.querySelector('[data-copy="1"]').onclick = async () => {
-      try {
-        await navigator.clipboard.writeText(f.ip);
-        showToast(`IP ${f.ip} скопирован`);
-      } catch {
-        showToast("Не удалось скопировать IP", true);
-      }
-    };
-    row.querySelector('[data-remove="1"]').onclick = async () => {
-      const res = await window.pywebview.api.remove_friend(idx);
-      if (res.ok) {
-        renderFriends(res.friends);
-        showToast(res.message);
-      } else {
-        showToast(res.error, true);
+        showToast(res?.error || "Не удалось удалить из друзей", true);
       }
     };
     list.appendChild(row);
   });
 }
 
-async function handleAddFriend() {
-  const nameEl = $("friendNameInput");
-  const ipEl = $("friendIpInput");
-  if (!nameEl || !ipEl) return;
+function renderNetworkPlayersModal() {
+  const list = $("networkPlayersList");
+  if (!list) return;
+  const q = ($("networkPlayersSearch")?.value || "").trim().toLowerCase();
+  list.innerHTML = "";
 
-  const res = await window.pywebview.api.add_friend(nameEl.value, ipEl.value);
-  if (res.ok) {
-    nameEl.value = "";
-    ipEl.value = "";
-    renderFriends(res.friends);
-    showToast(res.message);
+  const filtered = cachedNetworkPlayers.filter((p) =>
+    !q || p.username.toLowerCase().includes(q)
+  );
+
+  if (!filtered.length) {
+    list.innerHTML = `<div class="hint">Игроки не найдены.</div>`;
+    return;
+  }
+
+  filtered.forEach((p) => {
+    const status = p.status || "offline";
+    const statusLabel = PRESENCE_LABELS[status] || "Не в сети";
+    const row = document.createElement("div");
+    row.className = "list-item";
+    row.innerHTML = `
+      <div>
+        <div class="friend-name-row">
+          <span class="status-dot ${escapeHtml(status)}"></span>
+          <strong>${escapeHtml(p.username)}</strong>
+        </div>
+        <div class="friend-status-text ${escapeHtml(status)}">
+          ${escapeHtml(statusLabel)} · ${p.days || 0} сут. · ${p.achievements_count || 0} дост.
+        </div>
+      </div>
+      <div class="actions">
+        <button class="btn secondary btn-sm" data-profile="1" type="button">Профиль</button>
+        <button class="btn ${p.is_friend ? "secondary" : "primary"} btn-sm" data-friend-btn="1" type="button">
+          ${p.is_friend ? "В друзьях" : "+ Добавить"}
+        </button>
+      </div>
+    `;
+
+    row.querySelector('[data-profile="1"]').onclick = () => openProfileModal(p.username);
+    const fBtn = row.querySelector('[data-friend-btn="1"]');
+    fBtn.onclick = async () => {
+      fBtn.disabled = true;
+      try {
+        const res = p.is_friend
+          ? await window.pywebview.api.remove_network_friend(p.username)
+          : await window.pywebview.api.add_network_friend(p.username);
+        if (res && res.ok) {
+          showToast(res.message);
+          await loadNetworkPlayers(false);
+        } else {
+          showToast(res?.error || "Ошибка", true);
+        }
+      } finally {
+        fBtn.disabled = false;
+      }
+    };
+    list.appendChild(row);
+  });
+}
+
+async function loadNetworkPlayers(showErrors = false) {
+  if (!currentConfig.username || $("authOverlay")?.classList.contains("open")) return;
+  try {
+    const res = await window.pywebview.api.get_network_players();
+    if (!res || !res.ok) {
+      if (showErrors && res?.error) showToast(res.error, true);
+      return;
+    }
+
+    if (res.network) {
+      radminNetworkInfo = res.network;
+      updateRadminNetworkBanner();
+    }
+
+    cachedNetworkPlayers = res.players || [];
+    cachedNetworkFriends = res.friends || [];
+
+    // Уведомляем, если кто-то из друзей только что открыл свой мир
+    const nowInWorld = new Set(
+      cachedNetworkFriends.filter((f) => f.can_join).map((f) => f.username)
+    );
+    if (hasLoadedFriendsOnce) {
+      for (const name of nowInWorld) {
+        if (!prevFriendsInWorld.has(name)) {
+          showToast(`Друг ${name} открыл свой мир — можно подключиться!`);
+        }
+      }
+    }
+    prevFriendsInWorld = nowInWorld;
+    hasLoadedFriendsOnce = true;
+
+    renderFriends(cachedNetworkFriends);
+    if ($("networkPlayersModal")?.classList.contains("open")) {
+      renderNetworkPlayersModal();
+    }
+  } catch {
+    // игнорируем временные сетевые сбои
+  }
+}
+
+function openNetworkPlayersModal() {
+  const modal = $("networkPlayersModal");
+  if (!modal) return;
+  if ($("networkPlayersSearch")) $("networkPlayersSearch").value = "";
+  renderNetworkPlayersModal();
+  modal.classList.add("open");
+  modal.setAttribute("aria-hidden", "false");
+  loadNetworkPlayers(true);
+}
+
+function closeNetworkPlayersModal() {
+  const modal = $("networkPlayersModal");
+  if (!modal) return;
+  modal.classList.remove("open");
+  modal.setAttribute("aria-hidden", "true");
+}
+
+async function sendHeartbeatAndRefresh() {
+  if (!currentConfig.username || $("authOverlay")?.classList.contains("open")) return;
+  try {
+    const hb = await window.pywebview.api.send_heartbeat();
+    if (hb && hb.ok) {
+      if (hb.radmin) applyRadminStatusToPill(hb.radmin);
+      const giftsCnt = Number(hb.pending_gifts_count || 0);
+      updateGiftsBadge(giftsCnt);
+      if (prevPendingGiftsCount !== null && giftsCnt > prevPendingGiftsCount) {
+        showToast("Тебе пришёл подарочный сундук! Открой раздел «Подарки».");
+      }
+      prevPendingGiftsCount = giftsCnt;
+    }
+  } catch {
+    // игнорируем временные сетевые сбои
+  }
+  await loadNetworkPlayers(false);
+}
+
+// --- Модалка профиля игрока ---
+function renderProfileModal(profile) {
+  if (!profile) return;
+  activeProfileData = profile;
+  activeProfileUsername = profile.username;
+
+  $("profileUsername").textContent = profile.username;
+  $("profileBalance").textContent = String(profile.balance ?? 0);
+
+  const status = profile.presence?.status || "offline";
+  const pill = $("profileStatusPill");
+  if (pill) {
+    pill.textContent = PRESENCE_LABELS[status] || "Не в сети";
+    pill.className = `presence-pill ${status}`;
+  }
+
+  const st = profile.stats || {};
+  $("profileStatDays").textContent = String(st.days ?? 0);
+  $("profileStatXp").textContent = String(st.xp ?? 0);
+  $("profileStatBlocks").textContent = String(st.blocks ?? 0);
+  $("profileStatAchievements").textContent = `${st.claimed_achievements_count ?? 0} / ${st.total_achievements_count ?? 0}`;
+  $("profileStatQuests").textContent = String(st.quests_completed ?? 0);
+  $("profileStatEarned").textContent = String(st.total_earned ?? 0);
+
+  const joinBtn = $("profileJoinBtn");
+  const friendBtn = $("profileFriendToggleBtn");
+  const interactions = $("profileInteractions");
+
+  if (profile.is_self) {
+    joinBtn?.classList.add("hidden");
+    friendBtn?.classList.add("hidden");
+    interactions?.classList.add("hidden");
   } else {
+    interactions?.classList.remove("hidden");
+    if (joinBtn) {
+      const canJoin = Boolean(profile.presence?.can_join && profile.presence?.radmin_ip);
+      joinBtn.classList.toggle("hidden", !canJoin);
+      joinBtn.onclick = () =>
+        joinNetworkFriend({
+          username: profile.username,
+          radmin_ip: profile.presence.radmin_ip,
+          host_port: profile.presence.host_port,
+          can_join: true,
+        });
+    }
+    if (friendBtn) {
+      friendBtn.classList.remove("hidden");
+      friendBtn.textContent = profile.is_friend ? "Удалить из друзей" : "+ В друзья";
+      friendBtn.onclick = async () => {
+        friendBtn.disabled = true;
+        try {
+          const res = profile.is_friend
+            ? await window.pywebview.api.remove_network_friend(profile.username)
+            : await window.pywebview.api.add_network_friend(profile.username);
+          if (res && res.ok) {
+            showToast(res.message);
+            await Promise.all([loadNetworkPlayers(false), openProfileModal(profile.username)]);
+          } else {
+            showToast(res?.error || "Ошибка", true);
+          }
+        } finally {
+          friendBtn.disabled = false;
+        }
+      };
+    }
+  }
+}
+
+async function openProfileModal(username) {
+  const modal = $("profileModal");
+  if (!modal) return;
+  activeProfileUsername = username;
+  $("profileUsername").textContent = username || "Загрузка...";
+  $("transferAmountInput").value = "";
+  $("giftMessageInput").value = "";
+  modal.classList.add("open");
+  modal.setAttribute("aria-hidden", "false");
+
+  const res = await window.pywebview.api.get_player_profile(username);
+  if (!res || !res.ok) {
+    showToast(res?.error || "Не удалось загрузить профиль", true);
+    closeProfileModal();
+    return;
+  }
+  renderProfileModal(res.profile);
+}
+
+function closeProfileModal() {
+  const modal = $("profileModal");
+  if (!modal) return;
+  modal.classList.remove("open");
+  modal.setAttribute("aria-hidden", "true");
+}
+
+async function handleTransferCoins() {
+  if (isProfileActionBusy || !activeProfileUsername) return;
+  const amount = Number($("transferAmountInput")?.value);
+  if (!Number.isInteger(amount) || amount <= 0) {
+    showToast("Введи целую сумму больше 0", true);
+    return;
+  }
+  isProfileActionBusy = true;
+  const btn = $("transferCoinsBtn");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await window.pywebview.api.transfer_coins(activeProfileUsername, amount);
+    if (!res || !res.ok) {
+      showToast(res?.error || "Ошибка перевода", true);
+      return;
+    }
+    $("transferAmountInput").value = "";
+    if (res.balance !== undefined && res.balance !== null) {
+      updateBalanceDisplays(res.balance);
+    }
+    showToast(res.message);
+    await openProfileModal(activeProfileUsername);
+  } finally {
+    isProfileActionBusy = false;
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function handleSendCrateGift() {
+  if (isProfileActionBusy || !activeProfileUsername) return;
+  const crateType = $("giftCrateTypeSelect")?.value || "common";
+  const message = ($("giftMessageInput")?.value || "").trim();
+  isProfileActionBusy = true;
+  const btn = $("sendCrateGiftBtn");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await window.pywebview.api.gift_crate(activeProfileUsername, crateType, message);
+    if (!res || !res.ok) {
+      showToast(res?.error || "Не удалось отправить подарок", true);
+      return;
+    }
+    $("giftMessageInput").value = "";
+    if (res.balance !== undefined && res.balance !== null) {
+      updateBalanceDisplays(res.balance);
+    }
+    showToast(res.message);
+  } finally {
+    isProfileActionBusy = false;
+    if (btn) btn.disabled = false;
+  }
+}
+
+// --- Подарки ---
+function updateGiftsBadge(count) {
+  const badge = $("giftsCountBadge");
+  if (!badge) return;
+  badge.textContent = String(count);
+  badge.classList.toggle("hidden", count <= 0);
+}
+
+function renderGiftsModalList() {
+  const list = $("giftsList");
+  if (!list) return;
+  list.innerHTML = "";
+
+  if (!cachedGifts.length) {
+    list.innerHTML = `<div class="hint">Входящих подарков пока нет.</div>`;
+    return;
+  }
+
+  cachedGifts.forEach((g) => {
+    const crateTitle = g.crate_type === "ender" ? "Эндер-сундук" : "Обычный сундук";
+    const row = document.createElement("div");
+    row.className = "list-item";
+    row.innerHTML = `
+      <div>
+        <strong>${escapeHtml(crateTitle)}</strong>
+        <div class="hint">От: <strong>${escapeHtml(g.sender)}</strong>${g.message ? ` — «${escapeHtml(g.message)}»` : ""}</div>
+      </div>
+      <button class="btn primary btn-sm" data-open-gift="1" type="button" ${isGiftOpenBusy ? "disabled" : ""}>Открыть</button>
+    `;
+
+    const btn = row.querySelector('[data-open-gift="1"]');
+    btn.onclick = async () => {
+      if (isGiftOpenBusy) return;
+      isGiftOpenBusy = true;
+      btn.disabled = true;
+      btn.innerHTML = `<span class="spinner"></span>`;
+      try {
+        const res = await window.pywebview.api.open_crate_gift(g.id);
+        if (!res || !res.ok) {
+          showToast(res?.error || "Не удалось открыть подарок", true);
+          return;
+        }
+        closeGiftsModal();
+        openCrateResultModal(res.crate_type || "common", res.drops || []);
+        await Promise.all([loadGifts(false), loadMarket()]);
+      } finally {
+        isGiftOpenBusy = false;
+      }
+    };
+    list.appendChild(row);
+  });
+}
+
+async function loadGifts(showError = false) {
+  const res = await window.pywebview.api.get_crate_gifts();
+  if (res && res.ok) {
+    cachedGifts = res.gifts || [];
+    prevPendingGiftsCount = cachedGifts.length;
+    updateGiftsBadge(cachedGifts.length);
+    renderGiftsModalList();
+  } else if (showError && res?.error) {
     showToast(res.error, true);
   }
+}
+
+function openGiftsModal() {
+  const modal = $("giftsModal");
+  if (!modal) return;
+  renderGiftsModalList();
+  modal.classList.add("open");
+  modal.setAttribute("aria-hidden", "false");
+  loadGifts(true);
+}
+
+function closeGiftsModal() {
+  const modal = $("giftsModal");
+  if (!modal) return;
+  modal.classList.remove("open");
+  modal.setAttribute("aria-hidden", "true");
+}
+
+// --- Рейтинг и лента событий ---
+function renderLeaderboard(players) {
+  const list = $("leaderboardList");
+  if (!list) return;
+  list.innerHTML = "";
+
+  if (!players || !players.length) {
+    list.innerHTML = `<div class="hint">Рейтинг пока пуст.</div>`;
+    return;
+  }
+
+  players.forEach((p, idx) => {
+    const rank = idx + 1;
+    const rankClass = rank <= 3 ? ` top-${rank}` : "";
+    const status = p.status || "offline";
+    const row = document.createElement("div");
+    row.className = "leader-row";
+    row.innerHTML = `
+      <div class="leader-left">
+        <div class="leader-rank${rankClass}">#${rank}</div>
+        <div>
+          <div class="friend-name-row">
+            <span class="status-dot ${escapeHtml(status)}"></span>
+            <strong>${escapeHtml(p.username)}</strong>
+          </div>
+          <div class="leader-meta">
+            Достижения: ${p.achievements_count}/${p.total_achievements_count} · ${p.days} сут. · Квестов: ${p.quests_completed}
+          </div>
+        </div>
+      </div>
+      <div class="price-tag">${renderCoinIconHtml(true)}<span>${p.balance}</span></div>
+    `;
+    row.onclick = () => openProfileModal(p.username);
+    list.appendChild(row);
+  });
+}
+
+function renderSocialEvents(events) {
+  const list = $("socialEventsList");
+  if (!list) return;
+  list.innerHTML = "";
+
+  if (!events || !events.length) {
+    list.innerHTML = `<div class="hint">Событий пока нет — открывай сундуки и выполняй достижения!</div>`;
+    return;
+  }
+
+  events.forEach((ev) => {
+    const row = document.createElement("div");
+    row.className = `event-row type-${escapeHtml(ev.event_type || "info")}`;
+    row.innerHTML = `
+      <div class="event-text"><strong>${escapeHtml(ev.username)}</strong> ${escapeHtml(ev.title)}</div>
+      <div class="event-time">${escapeHtml(formatEventTime(ev.created_at))}</div>
+    `;
+    list.appendChild(row);
+  });
+}
+
+async function loadSocialTab() {
+  const [lbRes, evRes] = await Promise.all([
+    window.pywebview.api.get_leaderboard(),
+    window.pywebview.api.get_social_events(),
+  ]);
+  if (lbRes && lbRes.ok) renderLeaderboard(lbRes.leaderboard);
+  if (evRes && evRes.ok) renderSocialEvents(evRes.events);
 }
 
 // --- Всплывающие подсказки (инвентарь и достижения) ---
@@ -1085,8 +1579,10 @@ async function handleConfirmSell() {
 function updateBalanceDisplays(balance) {
   const b1 = $("gameBalance");
   const b2 = $("marketBalance");
+  const b3 = $("socialBalance");
   if (b1) b1.textContent = balance;
   if (b2) b2.textContent = balance;
+  if (b3) b3.textContent = balance;
 }
 
 function updateDeliveryBadge(count) {
@@ -1449,21 +1945,25 @@ async function handleConfirmResetIsland() {
 }
 
 // --- Статус RadminVPN ---
-async function updateRadminPill() {
+function applyRadminStatusToPill(res) {
   const pill = $("radminPill");
-  if (!pill) return;
+  if (!pill || !res) return;
+  if (res.connected) {
+    pill.textContent = `RadminVPN: ${res.ip}`;
+    pill.classList.add("ok");
+  } else if (res.running) {
+    pill.textContent = "RadminVPN: нет сети";
+    pill.classList.remove("ok");
+  } else {
+    pill.textContent = "RadminVPN: выкл. (нажми)";
+    pill.classList.remove("ok");
+  }
+}
+
+async function updateRadminPill() {
   try {
     const res = await window.pywebview.api.get_radmin_status();
-    if (res.connected) {
-      pill.textContent = `RadminVPN: ${res.ip}`;
-      pill.classList.add("ok");
-    } else if (res.running) {
-      pill.textContent = "RadminVPN: нет сети";
-      pill.classList.remove("ok");
-    } else {
-      pill.textContent = "RadminVPN: выкл. (нажми)";
-      pill.classList.remove("ok");
-    }
+    applyRadminStatusToPill(res);
   } catch {
     // игнорируем временные ошибки
   }
@@ -1569,7 +2069,46 @@ function bindEvents() {
   $("syncStatsBtn")?.addEventListener("click", handleSyncStats);
   $("chooseDirBtn")?.addEventListener("click", handleChooseGameDir);
   $("launchBtn")?.addEventListener("click", handleLaunchGame);
-  $("addFriendBtn")?.addEventListener("click", handleAddFriend);
+
+  // Друзья, игроки сети и Radmin
+  $("openNetworkPlayersBtn")?.addEventListener("click", openNetworkPlayersModal);
+  $("refreshFriendsBtn")?.addEventListener("click", () => sendHeartbeatAndRefresh());
+  $("networkPlayersModalClose")?.addEventListener("click", closeNetworkPlayersModal);
+  $("networkPlayersCloseBtn")?.addEventListener("click", closeNetworkPlayersModal);
+  $("networkPlayersRefreshBtn")?.addEventListener("click", () => loadNetworkPlayers(true));
+  $("networkPlayersSearch")?.addEventListener("input", renderNetworkPlayersModal);
+  $("networkPlayersModal")?.addEventListener("click", (e) => {
+    if (e.target.id === "networkPlayersModal") closeNetworkPlayersModal();
+  });
+
+  $("copyRadminNameBtn")?.addEventListener("click", () =>
+    copyText(radminNetworkInfo.name || "skyblock_legacy", "Имя сети")
+  );
+  $("copyRadminPassBtn")?.addEventListener("click", () =>
+    copyText(radminNetworkInfo.password || "sky12345678", "Пароль сети")
+  );
+
+  // Профиль игрока
+  $("profileModalClose")?.addEventListener("click", closeProfileModal);
+  $("profileCloseBtn")?.addEventListener("click", closeProfileModal);
+  $("transferCoinsBtn")?.addEventListener("click", handleTransferCoins);
+  $("sendCrateGiftBtn")?.addEventListener("click", handleSendCrateGift);
+  $("profileModal")?.addEventListener("click", (e) => {
+    if (e.target.id === "profileModal") closeProfileModal();
+  });
+
+  // Подарки
+  $("openGiftsModalBtn")?.addEventListener("click", openGiftsModal);
+  $("giftsModalClose")?.addEventListener("click", closeGiftsModal);
+  $("giftsCloseBtn")?.addEventListener("click", closeGiftsModal);
+  $("giftsRefreshBtn")?.addEventListener("click", () => loadGifts(true));
+  $("giftsModal")?.addEventListener("click", (e) => {
+    if (e.target.id === "giftsModal") closeGiftsModal();
+  });
+
+  // Рейтинг и события
+  $("refreshSocialBtn")?.addEventListener("click", loadSocialTab);
+
   const updateBtn = $("updateAppBtn");
   if (updateBtn) {
     updateBtn.addEventListener("click", handleApplyUpdate);
@@ -1692,9 +2231,10 @@ function bindEvents() {
   });
   $("resetConfirmBtn")?.addEventListener("click", handleConfirmResetIsland);
 
-  // Мгновенная проверка сохранения мира при возврате в окно лаунчера
+  // Мгновенная проверка сохранения мира и статусов при возврате в окно лаунчера
   window.addEventListener("focus", () => {
     autoSyncWorldProgress(false);
+    sendHeartbeatAndRefresh();
   });
 
   document.addEventListener("keydown", (e) => {
@@ -1706,6 +2246,9 @@ function bindEvents() {
     if ($("questsModal")?.classList.contains("open")) closeQuestsModal();
     if ($("achievementsModal")?.classList.contains("open")) closeAchievementsModal();
     if ($("resetModal")?.classList.contains("open")) closeResetModal();
+    if ($("networkPlayersModal")?.classList.contains("open")) closeNetworkPlayersModal();
+    if ($("profileModal")?.classList.contains("open")) closeProfileModal();
+    if ($("giftsModal")?.classList.contains("open")) closeGiftsModal();
   });
 }
 
@@ -1717,6 +2260,11 @@ async function initApp() {
   await loadConfig();
   checkAppUpdate(false);
 
+  // Мягкий автозапуск RadminVPN при старте лаунчера (если установлен и выключен)
+  if (typeof window.pywebview?.api?.ensure_radmin_running === "function") {
+    window.pywebview.api.ensure_radmin_running().then(applyRadminStatusToPill).catch(() => {});
+  }
+
   const authRes = await window.pywebview.api.auth_check();
   if (!authRes.logged_in) {
     setAuthMode("login");
@@ -1724,13 +2272,22 @@ async function initApp() {
     await Promise.all([loadSkins(), updateRadminPill()]);
   } else {
     await loadConfig();
-    await Promise.all([loadSkins(), loadMarket(), syncSkyblockInventory(), updateRadminPill(), loadStats()]);
+    await Promise.all([
+      loadSkins(),
+      loadMarket(),
+      syncSkyblockInventory(),
+      updateRadminPill(),
+      loadStats(),
+      sendHeartbeatAndRefresh(),
+      loadSocialTab(),
+    ]);
     await loadQuests();
     await autoSyncWorldProgress(false);
   }
 
   setInterval(updateRadminPill, 5000);
   setInterval(() => autoSyncWorldProgress(false), 4000);
+  setInterval(sendHeartbeatAndRefresh, 15000);
 }
 
 window.addEventListener("pywebviewready", initApp);
@@ -2001,7 +2558,6 @@ function renderAchievementsModal() {
     sub.textContent = `Открыто ${doneCount} из ${cachedAchievements.length}. Наведи на достижение, чтобы увидеть условие выполнения (учитывается инвентарь, сундук Края и блоки на острове).`;
   }
 
-  // Сначала показываем невыполненные (к чему стремиться), потом уже полученные
   const sorted = [...cachedAchievements].sort((a, b) => Number(a.claimed) - Number(b.claimed));
 
   sorted.forEach((a) => {

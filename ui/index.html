@@ -27,14 +27,14 @@
           Обновить
         </button>
         <div class="app-version" id="appVersionText">v1.0.0</div>
-        
+
         <div class="status-pill" id="statusPill">Папка игры не выбрана</div>
         <div class="status-pill" id="radminPill" title="Нажми, чтобы запустить RadminVPN">RadminVPN: проверка...</div>
       </div>
     </aside>
 
     <main class="content">
-      <!-- Вкладка 1: Игра (скин, запуск, доставка, друзья, настройки) -->
+      <!-- Вкладка 1: Игра -->
       <section class="tab active" id="tab-game">
         <div class="page-head">
           <div>
@@ -46,6 +46,10 @@
               <img class="coin-icon" id="gameCoinIcon" alt="" />
               <strong id="gameBalance">—</strong>
             </div>
+            <button class="btn secondary delivery-trigger" id="openGiftsModalBtn" type="button">
+              Подарки
+              <span class="badge-count hidden" id="giftsCountBadge">0</span>
+            </button>
             <button class="btn secondary delivery-trigger" id="openQuestsModalBtn" type="button">
               Квесты
               <span class="badge-count hidden" id="questsReadyBadge">0</span>
@@ -63,7 +67,6 @@
             <div class="skin-panel">
               <div class="skin-stage" id="skinPreview"></div>
               <div class="skin-controls">
-                <label class="field-label" for="usernameInput">Никнейм</label>
                 <label class="field-label">Аккаунт</label>
                 <div class="account-box">
                   <strong id="accountUsername">—</strong>
@@ -83,19 +86,35 @@
             </div>
           </div>
 
-          <!-- Карточка друзей -->
+          <!-- Карточка друзей и сети RadminVPN -->
           <div class="card friends-card">
             <div class="card-head">
-              <h2>Друзья (RadminVPN)</h2>
+              <div>
+                <h2>Друзья</h2>
+                <div class="hint">Подключение доступно, когда друг в своём мире</div>
+              </div>
+              <div class="actions">
+                <button class="btn secondary btn-sm" id="refreshFriendsBtn" type="button" title="Обновить статусы">↻</button>
+                <button class="btn primary btn-sm" id="openNetworkPlayersBtn" type="button">+ Игроки сети</button>
+              </div>
             </div>
-            <div class="friend-form">
-              <input type="text" id="friendNameInput" placeholder="Имя друга" />
-              <input type="text" id="friendIpInput" placeholder="IP (26.x.x.x)" />
-              <button class="btn secondary" id="addFriendBtn" type="button">Добавить</button>
+
+            <div class="radmin-net-banner" id="radminNetBanner">
+              <div class="radmin-net-info">
+                <span class="radmin-net-label">Сеть RadminVPN:</span>
+                <code id="radminNetName">skyblock_legacy</code>
+                <button class="btn-link" id="copyRadminNameBtn" type="button">копировать</button>
+                <span class="radmin-net-sep">·</span>
+                <span class="radmin-net-label">Пароль:</span>
+                <code id="radminNetPass">sky12345678</code>
+                <button class="btn-link" id="copyRadminPassBtn" type="button">копировать</button>
+              </div>
             </div>
+
             <div class="friends-list" id="friendsList"></div>
           </div>
         </div>
+
         <!-- Статистика и награды монетами -->
         <div class="card stats-card">
           <div class="card-head">
@@ -170,6 +189,29 @@
         </div>
 
         <!-- Свёрнутые настройки и опасная зона -->
+        <div class="social-grid">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Таблица лидеров</h2>
+                <div class="hint">Нажми на игрока, чтобы открыть профиль</div>
+              </div>
+              <button class="btn secondary btn-sm" id="refreshSocialBtn" type="button" title="Обновить рейтинг и события">↻</button>
+            </div>
+            <div class="leaderboard-list" id="leaderboardList"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Лента событий</h2>
+                <div class="hint">Легендарки из сундуков, подарки и редкие достижения</div>
+              </div>
+            </div>
+            <div class="events-list" id="socialEventsList"></div>
+          </div>
+        </div>
+
         <details class="card advanced-box">
           <summary>Настройки игры и сброс острова</summary>
           <div class="advanced-body">
@@ -234,7 +276,7 @@
             <div class="crate-top">
               <div class="crate-badge ender">
                 <img class="coin-icon sm" data-coin-icon="1" alt="" />
-                <span>1000</span>
+                <span>500</span>
               </div>
               <div class="crate-preview" id="enderCratePreview"></div>
             </div>
@@ -278,11 +320,131 @@
           </div>
         </div>
       </section>
+
     </main>
   </div>
 
   <!-- Всплывающая подсказка инвентаря -->
   <div class="mc-tooltip" id="mcTooltip" aria-hidden="true"></div>
+
+  <!-- Модалка: Игроки в сети (добавление друзей) -->
+  <div class="modal-backdrop" id="networkPlayersModal" aria-hidden="true">
+    <div class="modal-card modal-wide" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <h2>Игроки в сети</h2>
+        <button class="modal-close" id="networkPlayersModalClose" type="button" aria-label="Закрыть">×</button>
+      </div>
+      <p class="muted">Выбери игрока из сети <strong>skyblock_legacy</strong> — имя берётся из аккаунта лаунчера, IP подтягивается автоматически.</p>
+      <div class="modal-field" style="margin-top:10px;">
+        <input type="text" id="networkPlayersSearch" placeholder="Поиск по нику..." autocomplete="off" />
+      </div>
+      <div class="network-players-list" id="networkPlayersList"></div>
+      <div class="modal-actions">
+        <button class="btn secondary" id="networkPlayersRefreshBtn" type="button">Обновить</button>
+        <button class="btn secondary" id="networkPlayersCloseBtn" type="button">Закрыть</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Модалка: Профиль игрока -->
+  <div class="modal-backdrop" id="profileModal" aria-hidden="true">
+    <div class="modal-card modal-wide" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <div class="profile-head-title">
+          <h2 id="profileUsername">—</h2>
+          <span class="presence-pill offline" id="profileStatusPill">Не в сети</span>
+        </div>
+        <button class="modal-close" id="profileModalClose" type="button" aria-label="Закрыть">×</button>
+      </div>
+
+      <div class="profile-balance-bar">
+        <div>
+          <div class="hint" style="margin:0;">Баланс игрока</div>
+          <div class="profile-balance-value">
+            <img class="coin-icon" data-coin-icon="1" alt="" />
+            <span id="profileBalance">0</span>
+          </div>
+        </div>
+        <div class="actions" id="profileTopActions">
+          <button class="btn primary btn-sm hidden" id="profileJoinBtn" type="button">Подключиться</button>
+          <button class="btn secondary btn-sm hidden" id="profileFriendToggleBtn" type="button">В друзья</button>
+        </div>
+      </div>
+
+      <div class="profile-stats-grid">
+        <div class="profile-stat-box">
+          <div class="hint">Сутки в мире</div>
+          <strong id="profileStatDays">0</strong>
+        </div>
+        <div class="profile-stat-box">
+          <div class="hint">Опыт (XP)</div>
+          <strong id="profileStatXp">0</strong>
+        </div>
+        <div class="profile-stat-box">
+          <div class="hint">Блоков</div>
+          <strong id="profileStatBlocks">0</strong>
+        </div>
+        <div class="profile-stat-box">
+          <div class="hint">Достижения</div>
+          <strong id="profileStatAchievements">0 / 0</strong>
+        </div>
+        <div class="profile-stat-box">
+          <div class="hint">Квестов сдано</div>
+          <strong id="profileStatQuests">0</strong>
+        </div>
+        <div class="profile-stat-box">
+          <div class="hint">Заработано всего</div>
+          <strong id="profileStatEarned">0</strong>
+        </div>
+      </div>
+
+      <!-- Взаимодействие с игроком (скрывается для собственного профиля) -->
+      <div class="profile-interactions" id="profileInteractions">
+        <div class="profile-action-box">
+          <div class="field-label">Перевести монеты</div>
+          <div class="profile-transfer-row">
+            <div class="price-input-wrap" style="flex:1;">
+              <img class="coin-icon sm" data-coin-icon="1" alt="" />
+              <input type="number" id="transferAmountInput" min="1" placeholder="Сумма" />
+            </div>
+            <button class="btn primary" id="transferCoinsBtn" type="button">Перевести</button>
+          </div>
+        </div>
+
+        <div class="profile-action-box">
+          <div class="field-label">Подарить сундук</div>
+          <div class="profile-gift-row">
+            <select id="giftCrateTypeSelect">
+              <option value="common">Обычный сундук (100 монет)</option>
+              <option value="ender">Эндер-сундук (500 монет)</option>
+            </select>
+            <input type="text" id="giftMessageInput" maxlength="120" placeholder="Подпись (необязательно)" />
+            <button class="btn secondary" id="sendCrateGiftBtn" type="button">Подарить</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-actions">
+        <button class="btn secondary" id="profileCloseBtn" type="button">Закрыть</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Модалка: Подарки -->
+  <div class="modal-backdrop" id="giftsModal" aria-hidden="true">
+    <div class="modal-card modal-wide" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <h2>Подарки от друзей</h2>
+        <button class="modal-close" id="giftsModalClose" type="button" aria-label="Закрыть">×</button>
+      </div>
+      <p class="muted">Открывай подаренные сундуки — выпавшие предметы сразу попадут в «Доставку».</p>
+      <div class="delivery-list" id="giftsList"></div>
+      <div class="modal-actions">
+        <button class="btn secondary" id="giftsRefreshBtn" type="button">Обновить</button>
+        <button class="btn secondary" id="giftsCloseBtn" type="button">Закрыть</button>
+      </div>
+    </div>
+  </div>
 
   <!-- Модалка: Доставка -->
   <div class="modal-backdrop" id="deliveryModal" aria-hidden="true">
@@ -447,6 +609,7 @@
       </form>
     </div>
   </div>
+
   <!-- Модалка: Квесты острова -->
   <div class="modal-backdrop" id="questsModal" aria-hidden="true">
     <div class="modal-card modal-wide" role="dialog" aria-modal="true">

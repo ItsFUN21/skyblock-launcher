@@ -1,12 +1,12 @@
 import base64
 import json
+import os
 import re
 import shutil
 import subprocess
 import threading
 import time
 from pathlib import Path
-import os
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -27,6 +27,11 @@ BACKUPS_DIR = DATA_DIR / "backups"
 TEMPLATE_DIR = BASE_DIR / "template"
 SKYBLOCK_WORLD_FOLDER = "SkyblockIsland"
 BRIDGE_DLL_SRC = BASE_DIR / "bridge" / "XINPUT9_1_0.dll"
+
+RADMIN_NETWORK = {
+    "name": "skyblock_legacy",
+    "password": "sky12345678",
+}
 
 HTTP_TIMEOUT = (12, 20)  # (connect_timeout, read_timeout) в секундах
 
@@ -109,6 +114,8 @@ class LauncherAPI:
         self._delivery_lock = threading.Lock()
         self._http = _create_http_session()
         self._last_synced_save_sig: dict[tuple[str, str], tuple[int, int]] = {}
+        self._game_session_mode: str | None = None  # "host" | "join" | None
+        self._radmin_autostart_attempted = False
 
     def _http_get(
         self,
@@ -361,7 +368,6 @@ class LauncherAPI:
             game_dir = Path(game_dir_str)
             target_world = (world_folder or SKYBLOCK_WORLD_FOLDER).strip() or SKYBLOCK_WORLD_FOLDER
 
-            # Берём актуальные параметры квеста с сервера перед списанием предметов
             q_resp = self._http_get(
                 f"{self._market_base()}/quests",
                 headers=self._market_headers(),
@@ -411,7 +417,6 @@ class LauncherAPI:
                 if not data.get("ok"):
                     raise RuntimeError(data.get("error", "Ошибка выполнения квеста"))
             except Exception as exc:
-                # Возвращаем предметы в инвентарь, если сервер не принял сдачу
                 try:
                     world_editor.add_item(
                         game_dir,
@@ -560,9 +565,9 @@ class LauncherAPI:
             if w == h:
                 base = img.crop((0, 0, w, h // 2))
                 overlays = (
-                    ((0, h // 2, w // 4, (h * 3) // 4), (0, h // 4)),                  # Штаны -> Нога
-                    ((w // 4, h // 2, (w * 5) // 8, (h * 3) // 4), (w // 4, h // 4)),  # Куртка -> Торс
-                    (((w * 5) // 8, h // 2, (w * 7) // 8, (h * 3) // 4), ((w * 5) // 8, h // 4)),  # Рукав -> Рука
+                    ((0, h // 2, w // 4, (h * 3) // 4), (0, h // 4)),
+                    ((w // 4, h // 2, (w * 5) // 8, (h * 3) // 4), (w // 4, h // 4)),
+                    (((w * 5) // 8, h // 2, (w * 7) // 8, (h * 3) // 4), ((w * 5) // 8, h // 4)),
                 )
                 for src_box, dst_xy in overlays:
                     overlay = img.crop(src_box)
@@ -579,26 +584,20 @@ class LauncherAPI:
 
             s = base.width // 64
 
-            # 1. Если это скин с тонкими руками (Alex, 3px), перестраиваем UV руки под классические 4px
             arm_gap = base.crop((54 * s, 20 * s, 56 * s, 32 * s))
             if arm_gap.getchannel("A").getbbox() is None:
                 arm_src = base.crop((40 * s, 16 * s, 56 * s, 32 * s))
                 arm_fixed = Image.new("RGBA", (16 * s, 16 * s), (0, 0, 0, 0))
-                # Внешняя сторона (4x12)
                 arm_fixed.paste(arm_src.crop((0, 4 * s, 4 * s, 16 * s)), (0, 4 * s))
-                # Передняя сторона (3x12 -> 4x12)
                 arm_fixed.paste(
                     arm_src.crop((4 * s, 4 * s, 7 * s, 16 * s)).resize((4 * s, 12 * s), Image.Resampling.NEAREST),
                     (4 * s, 4 * s),
                 )
-                # Внутренняя сторона (4x12)
                 arm_fixed.paste(arm_src.crop((7 * s, 4 * s, 11 * s, 16 * s)), (8 * s, 4 * s))
-                # Задняя сторона (3x12 -> 4x12)
                 arm_fixed.paste(
                     arm_src.crop((11 * s, 4 * s, 14 * s, 16 * s)).resize((4 * s, 12 * s), Image.Resampling.NEAREST),
                     (12 * s, 4 * s),
                 )
-                # Верх и низ руки (3x4 -> 4x4)
                 arm_fixed.paste(
                     arm_src.crop((4 * s, 0, 7 * s, 4 * s)).resize((4 * s, 4 * s), Image.Resampling.NEAREST),
                     (4 * s, 0),
@@ -609,16 +608,15 @@ class LauncherAPI:
                 )
                 base.paste(arm_fixed, (40 * s, 16 * s))
 
-            # 2. Убираем прозрачные пиксели на базовых частях тела (не трогая слой шлема 32..64, 0..16)
             solid_regions = (
-                (8 * s, 0, 24 * s, 8 * s),        # Верх/низ головы
-                (0, 8 * s, 32 * s, 16 * s),       # Стороны головы
-                (4 * s, 16 * s, 12 * s, 20 * s),  # Верх/низ ноги
-                (0, 20 * s, 16 * s, 32 * s),      # Стороны ноги
-                (20 * s, 16 * s, 36 * s, 20 * s), # Верх/низ торса
-                (16 * s, 20 * s, 40 * s, 32 * s), # Стороны торса
-                (44 * s, 16 * s, 52 * s, 20 * s), # Верх/низ руки
-                (40 * s, 20 * s, 56 * s, 32 * s), # Стороны руки
+                (8 * s, 0, 24 * s, 8 * s),
+                (0, 8 * s, 32 * s, 16 * s),
+                (4 * s, 16 * s, 12 * s, 20 * s),
+                (0, 20 * s, 16 * s, 32 * s),
+                (20 * s, 16 * s, 36 * s, 20 * s),
+                (16 * s, 20 * s, 40 * s, 32 * s),
+                (44 * s, 16 * s, 52 * s, 20 * s),
+                (40 * s, 20 * s, 56 * s, 32 * s),
             )
             px = base.load()
             for x0, y0, x1, y1 in solid_regions:
@@ -782,6 +780,31 @@ class LauncherAPI:
         except Exception:
             return False
 
+    def _is_host_port_listening(self, port: int = 25565) -> bool:
+        """Проверяет через netstat, слушает ли локальный сервер Minecraft указанный TCP-порт."""
+        try:
+            out = subprocess.check_output(
+                ["netstat", "-ano", "-p", "TCP"],
+                text=True,
+                errors="ignore",
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            pattern = re.compile(rf":{int(port)}\s+\S+\s+LISTENING\b", re.IGNORECASE)
+            return bool(pattern.search(out))
+        except Exception:
+            return False
+
+    def _detect_presence_status(self) -> str:
+        """Определяет актуальный статус игрока: online | in_world | in_friend_world."""
+        if not self._is_game_running():
+            self._game_session_mode = None
+            return "online"
+        if self._game_session_mode == "join":
+            return "in_friend_world"
+        if self._is_host_port_listening(25565):
+            return "in_world"
+        return "online"
+
     def _skyblock_dir(self) -> Path | None:
         game_dir = (self.config.get("game_dir") or "").strip()
         if not game_dir:
@@ -811,6 +834,7 @@ class LauncherAPI:
             "valid": valid,
             "exe_found": valid,
             "skyblock_world": SKYBLOCK_WORLD_FOLDER,
+            "radmin_network": RADMIN_NETWORK,
             "config": self.config,
         }
 
@@ -837,6 +861,7 @@ class LauncherAPI:
             "valid": valid,
             "exe_found": valid,
             "skyblock_world": SKYBLOCK_WORLD_FOLDER,
+            "radmin_network": RADMIN_NETWORK,
             "config": self.config,
             "message": "Настройки сохранены",
         }
@@ -867,6 +892,7 @@ class LauncherAPI:
                 "valid": valid,
                 "exe_found": valid,
                 "skyblock_world": SKYBLOCK_WORLD_FOLDER,
+                "radmin_network": RADMIN_NETWORK,
                 **self.config,
                 "config": self.config,
             }
@@ -1015,7 +1041,7 @@ class LauncherAPI:
                 self._apply_skin_to_game(skin_file)
 
         username = (self.config.get("username") or "Player").strip() or "Player"
-        return self._spawn_game(
+        res = self._spawn_game(
             exe_path,
             username,
             {
@@ -1023,6 +1049,9 @@ class LauncherAPI:
                 "SKYBLOCK_AUTOEXIT": "1",
             },
         )
+        if res.get("ok"):
+            self._game_session_mode = "host"
+        return res
 
     def join_friend(self, ip: str, name: str = "") -> dict:
         if not (self.config.get("auth_token") or "").strip():
@@ -1059,37 +1088,18 @@ class LauncherAPI:
             extra_args=["-ip", host, "-port", str(port)],
         )
         if res.get("ok"):
+            self._game_session_mode = "join"
             res["message"] = f"Подключение к {friend_name} ({host}:{port})..."
         return res
 
-    # --- Друзья и RadminVPN ---
-    def add_friend(self, name: str, ip: str) -> dict:
-        name = (name or "").strip()
-        host, port, err = self._parse_join_target(ip)
-        if not name:
-            return {"ok": False, "error": "Укажи имя друга"}
-        if err:
-            return {"ok": False, "error": err}
-        saved_ip = host if port == 25565 else f"{host}:{port}"
-        friends = list(self.config.get("friends") or [])
-        friends.append({"name": name, "ip": saved_ip})
-        self.config["friends"] = friends
-        persist_config(self.config)
-        return {"ok": True, "friends": friends, "message": f"Друг {name} добавлен"}
-
-    def remove_friend(self, index: int) -> dict:
-        friends = list(self.config.get("friends") or [])
-        if index < 0 or index >= len(friends):
-            return {"ok": False, "error": "Запись не найдена"}
-        removed = friends.pop(index)
-        self.config["friends"] = friends
-        persist_config(self.config)
-        return {"ok": True, "friends": friends, "message": f"Удалён {removed['name']}"}
-
+    # --- RadminVPN, онлайн-присутствие и социальные функции ---
     def get_radmin_status(self) -> dict:
         running = False
         connected = False
         ip = None
+        exe = Path(self.config.get("radmin_path") or DEFAULT_CONFIG["radmin_path"])
+        installed = exe.exists()
+
         try:
             tasks = subprocess.check_output(
                 ["tasklist", "/NH"],
@@ -1116,7 +1126,14 @@ class LauncherAPI:
         except Exception:
             pass
 
-        return {"ok": True, "running": running, "connected": connected, "ip": ip}
+        return {
+            "ok": True,
+            "installed": installed,
+            "running": running,
+            "connected": connected,
+            "ip": ip,
+            "network": RADMIN_NETWORK,
+        }
 
     def start_radmin(self) -> dict:
         exe = Path(self.config.get("radmin_path") or DEFAULT_CONFIG["radmin_path"])
@@ -1127,6 +1144,302 @@ class LauncherAPI:
             return {"ok": True, "message": "RadminVPN запускается..."}
         except Exception as exc:
             return {"ok": False, "error": f"Не удалось запустить RadminVPN: {exc}"}
+
+    def ensure_radmin_running(self) -> dict:
+        """Мягко запускает RadminVPN один раз за сессию лаунчера, если он установлен, но не запущен."""
+        status = self.get_radmin_status()
+        if status.get("connected") or status.get("running"):
+            return status
+        if self._radmin_autostart_attempted or not status.get("installed"):
+            return status
+        self._radmin_autostart_attempted = True
+        self.start_radmin()
+        return {**status, "auto_started": True}
+
+    def send_heartbeat(self) -> dict:
+        if not (self.config.get("auth_token") or "").strip():
+            return {"ok": False, "auth_required": True}
+        radmin = self.get_radmin_status()
+        status = self._detect_presence_status()
+        try:
+            r = self._http_post(
+                f"{self._market_base()}/presence/heartbeat",
+                json_body={
+                    "radmin_ip": radmin.get("ip") or "",
+                    "status": status,
+                    "host_port": 25565,
+                },
+                headers=self._market_headers(),
+                timeout=(6, 10),
+            )
+            if r.status_code == 401:
+                return {"ok": False, "auth_required": True}
+            data = r.json()
+            if not data.get("ok"):
+                return {"ok": False, "error": data.get("error", "Ошибка heartbeat")}
+            return {
+                "ok": True,
+                "status": data.get("status", status),
+                "radmin": radmin,
+                "pending_gifts_count": int(data.get("pending_gifts_count", 0)),
+                "latest_event_id": int(data.get("latest_event_id", 0)),
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"Ошибка heartbeat: {exc}", "radmin": radmin}
+
+    def get_network_players(self) -> dict:
+        if not (self.config.get("auth_token") or "").strip():
+            return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+        radmin = self.get_radmin_status()
+        try:
+            r = self._http_get(
+                f"{self._market_base()}/presence/players",
+                headers=self._market_headers(),
+            )
+            if r.status_code == 401:
+                return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+            data = r.json()
+            if not data.get("ok"):
+                return {"ok": False, "error": data.get("error", "Не удалось загрузить игроков")}
+            return {
+                "ok": True,
+                "network": data.get("network") or RADMIN_NETWORK,
+                "players": data.get("players") or [],
+                "friends": data.get("friends") or [],
+                "radmin": radmin,
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"Ошибка сети: {exc}", "radmin": radmin}
+
+    def add_network_friend(self, username: str) -> dict:
+        if not (self.config.get("auth_token") or "").strip():
+            return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+        target = (username or "").strip()
+        if not target:
+            return {"ok": False, "error": "Укажи ник игрока"}
+        try:
+            r = self._http_post(
+                f"{self._market_base()}/friends/add",
+                json_body={"friend_username": target},
+                headers=self._market_headers(),
+            )
+            if r.status_code == 401:
+                return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+            data = r.json()
+            if not data.get("ok"):
+                return {"ok": False, "error": data.get("error", "Не удалось добавить в друзья")}
+            added = data.get("friend_username") or target
+            return {"ok": True, "friend_username": added, "message": f"{added} добавлен в друзья"}
+        except Exception as exc:
+            return {"ok": False, "error": f"Ошибка сети: {exc}"}
+
+    def remove_network_friend(self, username: str) -> dict:
+        if not (self.config.get("auth_token") or "").strip():
+            return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+        target = (username or "").strip()
+        if not target:
+            return {"ok": False, "error": "Укажи ник игрока"}
+        try:
+            r = self._http_post(
+                f"{self._market_base()}/friends/remove",
+                json_body={"friend_username": target},
+                headers=self._market_headers(),
+            )
+            if r.status_code == 401:
+                return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+            data = r.json()
+            if not data.get("ok"):
+                return {"ok": False, "error": data.get("error", "Не удалось удалить из друзей")}
+            return {"ok": True, "friend_username": target, "message": f"{target} удалён из друзей"}
+        except Exception as exc:
+            return {"ok": False, "error": f"Ошибка сети: {exc}"}
+
+    def get_player_profile(self, username: str = "") -> dict:
+        if not (self.config.get("auth_token") or "").strip():
+            return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+        target = (username or "").strip()
+        params = {"username": target} if target else None
+        try:
+            r = self._http_get(
+                f"{self._market_base()}/users/profile",
+                params=params,
+                headers=self._market_headers(),
+            )
+            if r.status_code == 401:
+                return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+            data = r.json()
+            if not data.get("ok"):
+                return {"ok": False, "error": data.get("error", "Не удалось загрузить профиль")}
+            return {"ok": True, "profile": data["profile"]}
+        except Exception as exc:
+            return {"ok": False, "error": f"Ошибка сети: {exc}"}
+
+    def transfer_coins(self, recipient: str, amount: int) -> dict:
+        if not (self.config.get("auth_token") or "").strip():
+            return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+        target = (recipient or "").strip()
+        try:
+            amt = int(amount)
+        except Exception:
+            return {"ok": False, "error": "Укажи корректную сумму"}
+        if not target:
+            return {"ok": False, "error": "Укажи получателя"}
+        if amt <= 0:
+            return {"ok": False, "error": "Сумма должна быть больше 0"}
+        try:
+            r = self._http_post(
+                f"{self._market_base()}/coins/transfer",
+                json_body={"recipient": target, "amount": amt},
+                headers=self._market_headers(),
+            )
+            if r.status_code == 401:
+                return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+            data = r.json()
+            if not data.get("ok"):
+                return {"ok": False, "error": data.get("error", "Ошибка перевода")}
+            rec = data.get("recipient") or target
+            return {
+                "ok": True,
+                "recipient": rec,
+                "amount": amt,
+                "balance": data.get("balance"),
+                "message": f"Переведено {amt} монет игроку {rec}",
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"Ошибка сети: {exc}"}
+
+    def gift_crate(self, recipient: str, crate_type: str, message: str = "") -> dict:
+        if not (self.config.get("auth_token") or "").strip():
+            return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+        target = (recipient or "").strip()
+        ctype = (crate_type or "").strip()
+        if not target or not ctype:
+            return {"ok": False, "error": "Укажи получателя и тип сундука"}
+        try:
+            r = self._http_post(
+                f"{self._market_base()}/crates/gift",
+                json_body={
+                    "recipient": target,
+                    "crate_type": ctype,
+                    "message": (message or "").strip()[:120],
+                },
+                headers=self._market_headers(),
+            )
+            if r.status_code == 401:
+                return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+            data = r.json()
+            if not data.get("ok"):
+                return {"ok": False, "error": data.get("error", "Не удалось отправить подарок")}
+            rec = data.get("recipient") or target
+            crate_label = "Эндер-сундук" if ctype == "ender" else "Обычный сундук"
+            return {
+                "ok": True,
+                "recipient": rec,
+                "crate_type": ctype,
+                "balance": data.get("balance"),
+                "message": f"{crate_label} подарен игроку {rec}!",
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"Ошибка сети: {exc}"}
+
+    def get_crate_gifts(self) -> dict:
+        if not (self.config.get("auth_token") or "").strip():
+            return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+        try:
+            r = self._http_get(
+                f"{self._market_base()}/crates/gifts",
+                headers=self._market_headers(),
+            )
+            if r.status_code == 401:
+                return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+            data = r.json()
+            if not data.get("ok"):
+                return {"ok": False, "error": data.get("error", "Не удалось загрузить подарки")}
+            return {"ok": True, "gifts": data.get("gifts") or []}
+        except Exception as exc:
+            return {"ok": False, "error": f"Ошибка сети: {exc}"}
+
+    def open_crate_gift(self, gift_id: int) -> dict:
+        if not (self.config.get("auth_token") or "").strip():
+            return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+        try:
+            r = self._http_post(
+                f"{self._market_base()}/crates/gifts/{int(gift_id)}/open",
+                headers=self._market_headers(),
+            )
+            if r.status_code == 401:
+                return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+            data = r.json()
+            if not data.get("ok"):
+                return {"ok": False, "error": data.get("error", "Не удалось открыть подарок")}
+            return {
+                "ok": True,
+                "gift_id": data.get("gift_id"),
+                "sender": data.get("sender"),
+                "crate_type": data.get("crate_type"),
+                "message": data.get("message") or "",
+                "drops": data.get("drops") or [],
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"Ошибка сети: {exc}"}
+
+    def get_leaderboard(self) -> dict:
+        if not (self.config.get("auth_token") or "").strip():
+            return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+        try:
+            r = self._http_get(
+                f"{self._market_base()}/leaderboard",
+                headers=self._market_headers(),
+            )
+            if r.status_code == 401:
+                return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+            data = r.json()
+            if not data.get("ok"):
+                return {"ok": False, "error": data.get("error", "Не удалось загрузить рейтинг")}
+            return {"ok": True, "leaderboard": data.get("leaderboard") or []}
+        except Exception as exc:
+            return {"ok": False, "error": f"Ошибка сети: {exc}"}
+
+    def get_social_events(self) -> dict:
+        if not (self.config.get("auth_token") or "").strip():
+            return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+        try:
+            r = self._http_get(
+                f"{self._market_base()}/events",
+                headers=self._market_headers(),
+            )
+            if r.status_code == 401:
+                return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+            data = r.json()
+            if not data.get("ok"):
+                return {"ok": False, "error": data.get("error", "Не удалось загрузить события")}
+            return {"ok": True, "events": data.get("events") or []}
+        except Exception as exc:
+            return {"ok": False, "error": f"Ошибка сети: {exc}"}
+
+    # Совместимость со старым списком друзей (до обновления UI)
+    def add_friend(self, name: str, ip: str) -> dict:
+        name = (name or "").strip()
+        host, port, err = self._parse_join_target(ip)
+        if not name:
+            return {"ok": False, "error": "Укажи имя друга"}
+        if err:
+            return {"ok": False, "error": err}
+        saved_ip = host if port == 25565 else f"{host}:{port}"
+        friends = list(self.config.get("friends") or [])
+        friends.append({"name": name, "ip": saved_ip})
+        self.config["friends"] = friends
+        persist_config(self.config)
+        return {"ok": True, "friends": friends, "message": f"Друг {name} добавлен"}
+
+    def remove_friend(self, index: int) -> dict:
+        friends = list(self.config.get("friends") or [])
+        if index < 0 or index >= len(friends):
+            return {"ok": False, "error": "Запись не найдена"}
+        removed = friends.pop(index)
+        self.config["friends"] = friends
+        persist_config(self.config)
+        return {"ok": True, "friends": friends, "message": f"Удалён {removed['name']}"}
 
     # --- Чтение мира и инвентаря ---
     def list_worlds(self) -> dict:
@@ -1297,12 +1610,10 @@ class LauncherAPI:
             username = (self.config.get("username") or "Player").strip()
             game_dir = Path(self.config["game_dir"])
 
-            # 1. Сначала проверяем, что мир доступен и в инвентаре есть место
             has_space, space_err = self._has_inventory_space(game_dir, world_folder, player_uid)
             if not has_space:
                 return {"ok": False, "error": space_err}
 
-            # 2. Сначала подтверждаем выдачу на сервере, чтобы при обрыве связи не писать предмет в мир
             r = self._http_post(
                 f"{self._market_base()}/deliveries/{int(delivery_id)}/claim",
                 json_body={"username": username},
@@ -1314,7 +1625,6 @@ class LauncherAPI:
             if not data.get("ok"):
                 return {"ok": False, "error": data.get("error", "Ошибка подтверждения доставки")}
 
-            # 3. Только после ответа сервера записываем предмет в локальный мир
             world_editor.add_item(
                 game_dir,
                 BACKUPS_DIR,
