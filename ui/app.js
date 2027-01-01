@@ -1,6 +1,7 @@
 const $ = (id) => document.getElementById(id);
 
 let currentConfig = {};
+let launchOnlineMode = false;
 let activeWorldFolder = "SkyblockIsland";
 let activePlayerUid = null;
 let cachedDeliveries = [];
@@ -533,7 +534,8 @@ function renderSkinsModalGrid() {
       const res = await window.pywebview.api.equip_skin(skin.filename);
       if (res.ok) {
         currentConfig.selected_skin = res.selected_skin;
-        renderMainSkinPreview();
+        setWorldMode(Boolean(cfg.online_mode), false);
+  renderMainSkinPreview();
         renderSkinsModalGrid();
         showToast(res.message);
       } else {
@@ -784,8 +786,22 @@ async function handleChooseGameDir() {
   }
 }
 
+function setWorldMode(isOnline, persist = false) {
+  launchOnlineMode = Boolean(isOnline);
+  document.querySelectorAll("#worldModeToggle .mode-btn").forEach((btn) => {
+    btn.classList.toggle("active", (btn.dataset.mode === "online") === launchOnlineMode);
+  });
+  const playBtn = $("launchBtn");
+  if (playBtn) {
+    playBtn.textContent = launchOnlineMode ? "Играть (Онлайн)" : "Играть (Оффлайн)";
+  }
+  if (persist && typeof window.pywebview?.api?.save_config === "function") {
+    window.pywebview.api.save_config({ online_mode: launchOnlineMode }).catch(() => {});
+  }
+}
+
 async function handleLaunchGame() {
-  const res = await window.pywebview.api.launch_game();
+  const res = await window.pywebview.api.launch_game(launchOnlineMode);
   if (res && res.ok) {
     showToast(res.message || "Игра запускается...");
     setTimeout(() => sendHeartbeatAndRefresh(),
@@ -2127,6 +2143,9 @@ function bindEvents() {
   $("syncStatsBtn")?.addEventListener("click", handleSyncStats);
   $("chooseDirBtn")?.addEventListener("click", handleChooseGameDir);
   $("launchBtn")?.addEventListener("click", handleLaunchGame);
+  document.querySelectorAll("#worldModeToggle .mode-btn").forEach((btn) => {
+    btn.addEventListener("click", () => setWorldMode(btn.dataset.mode === "online", true));
+  });
 
   // Друзья, игроки сети и Radmin
   $("openNetworkPlayersBtn")?.addEventListener("click", openNetworkPlayersModal);

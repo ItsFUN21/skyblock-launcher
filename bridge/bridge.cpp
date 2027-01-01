@@ -522,7 +522,11 @@ static void __fastcall Hook_ValidatePlayerSpawnPosition(void* playerList, void* 
     double* pz = reinterpret_cast<double*>(player + 0x88);
 
     // В обычном мире (dim == 0), если игрок заспавнился ниже Y=60 — возвращаем на спавн острова
-    if (dim == 0 && *py < 60.0) {
+    auto absd = [](double v) { return v < 0.0 ? -v : v; };
+    bool belowIsland = (*py < 60.0);
+    bool randomScatter = (absd(*px - 2.5) <= 20.0 && absd(*pz - 2.5) <= 20.0) &&
+                         (absd(*px - 2.5) > 1.5 || absd(*pz - 2.5) > 1.5);
+    if (dim == 0 && (belowIsland || randomScatter)) {
         char buf[160];
         snprintf(buf, sizeof(buf),
                  "[SkyblockBridge] Spawn fix: (%.2f, %.2f, %.2f) -> (2.50, 65.00, 2.50)",

@@ -61,6 +61,7 @@ DEFAULT_CONFIG = {
     "market_api_key": "",
     "radmin_path": r"C:\Program Files (x86)\Radmin VPN\RvRvpnGui.exe",
     "friends": [],
+    "online_mode": False,
 }
 
 
@@ -806,6 +807,8 @@ class LauncherAPI:
             return "online"
         if self._game_session_mode == "join":
             return "in_friend_world"
+        if self._game_session_mode == "solo":
+            return "online"
         if self._game_session_mode == "host":
             return "in_world"
         if self._is_host_port_listening(25565):
@@ -866,6 +869,7 @@ class LauncherAPI:
             "market_url",
             "market_api_key",
             "radmin_path",
+            "online_mode",
         )
         for key in allowed_keys:
             if key in patch:
@@ -1040,7 +1044,7 @@ class LauncherAPI:
         except Exception as exc:
             return {"ok": False, "error": f"Ошибка запуска: {exc}"}
 
-    def launch_game(self) -> dict:
+    def launch_game(self, online_mode: bool | None = None) -> dict:
         if not (self.config.get("auth_token") or "").strip():
             return {"ok": False, "error": "Сначала войди в аккаунт"}
         game_dir_str = (self.config.get("game_dir") or "").strip()
@@ -1067,8 +1071,16 @@ class LauncherAPI:
                 "SKYBLOCK_AUTOEXIT": "1",
             },
         )
+        is_online = bool(self.config.get("online_mode", False)) if online_mode is None else bool(online_mode)
+        self.config["online_mode"] = is_online
+        persist_config(self.config)
         if res.get("ok"):
-            self._game_session_mode = "host"
+            self._game_session_mode = "host" if is_online else "solo"
+            res["message"] = (
+                "Запуск Minecraft (Онлайн — друзья могут зайти)..."
+                if is_online
+                else "Запуск Minecraft (Оффлайн — закрыто для друзей)..."
+            )
             self._trigger_heartbeat_async()
         return res
 
