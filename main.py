@@ -116,6 +116,9 @@ class LauncherAPI:
         self._last_synced_save_sig: dict[tuple[str, str], tuple[int, int]] = {}
         self._game_session_mode: str | None = None  # "host" | "join" | None
         self._radmin_autostart_attempted = False
+        self._heartbeat_stop = threading.Event()
+        self._hb_thread = threading.Thread(target=self._heartbeat_loop, daemon=True)
+        self._hb_thread.start()
 
     def _http_get(
         self,
@@ -781,29 +784,40 @@ class LauncherAPI:
             return False
 
     def _is_host_port_listening(self, port: int = 25565) -> bool:
-        """Проверяет через netstat, слушает ли локальный сервер Minecraft указанный TCP-порт."""
         try:
             out = subprocess.check_output(
-                ["netstat", "-ano", "-p", "TCP"],
+                ["netstat", "-ano"],
                 text=True,
                 errors="ignore",
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
-            pattern = re.compile(rf":{int(port)}\s+\S+\s+LISTENING\b", re.IGNORECASE)
+            pattern = re.compile(rf"(?:TCP|UDP)\s+\S+:{int(port)}\b", re.IGNORECASE)
             return bool(pattern.search(out))
         except Exception:
             return False
 
     def _detect_presence_status(self) -> str:
-        """Определяет актуальный статус игрока: online | in_world | in_friend_world."""
         if not self._is_game_running():
             self._game_session_mode = None
             return "online"
         if self._game_session_mode == "join":
             return "in_friend_world"
+        if self._game_session_mode == "host":
+            return "in_world"
         if self._is_host_port_listening(25565):
             return "in_world"
         return "online"
+
+    def _heartbeat_loop(self) -> None:
+        while not self._heartbeat_stop.wait(12.0):
+            try:
+                if (self.config.get("auth_token") or "").strip():
+                    self.send_heartbeat()
+            except Exception:
+                pass
+
+    def _trigger_heartbeat_async(self) -> None:
+        threading.Thread(target=self.send_heartbeat, daemon=True).start()
 
     def _skyblock_dir(self) -> Path | None:
         game_dir = (self.config.get("game_dir") or "").strip()
@@ -1051,6 +1065,7 @@ class LauncherAPI:
         )
         if res.get("ok"):
             self._game_session_mode = "host"
+            self._trigger_heartbeat_async()
         return res
 
     def join_friend(self, ip: str, name: str = "") -> dict:
@@ -1089,6 +1104,7 @@ class LauncherAPI:
         )
         if res.get("ok"):
             self._game_session_mode = "join"
+            self._trigger_heartbeat_async()
             res["message"] = f"Подключение к {friend_name} ({host}:{port})..."
         return res
 
@@ -1182,6 +1198,7 @@ class LauncherAPI:
                 "status": data.get("status", status),
                 "radmin": radmin,
                 "pending_gifts_count": int(data.get("pending_gifts_count", 0)),
+                "pending_friend_requests_count": int(data.get("pending_friend_requests_count", 0)),
                 "latest_event_id": int(data.get("latest_event_id", 0)),
             }
         except Exception as exc:
@@ -1206,6 +1223,7 @@ class LauncherAPI:
                 "network": data.get("network") or RADMIN_NETWORK,
                 "players": data.get("players") or [],
                 "friends": data.get("friends") or [],
+                "incoming_requests": data.get("incoming_requests") or [],
                 "radmin": radmin,
             }
         except Exception as exc:
@@ -1229,7 +1247,39 @@ class LauncherAPI:
             if not data.get("ok"):
                 return {"ok": False, "error": data.get("error", "Не удалось добавить в друзья")}
             added = data.get("friend_username") or target
-            return {"ok": True, "friend_username": added, "message": f"{added} добавлен в друзья"}
+            status = data.get("status") or "pending"
+            msg = data.get("message") or (
+                f"{added} теперь у тебя в друзьях"
+                if status in ("friend", "accepted")
+                else f"Заявка в друзья отправлена игроку {added}"
+            )
+            return {"ok": True, "status": status, "friend_username": added, "message": msg}
+        except Exception as exc:
+            return {"ok": False, "error": f"Ошибка сети: {exc}"}
+
+    def respond_friend_request(self, sender: str, action: str) -> dict:
+        if not (self.config.get("auth_token") or "").strip():
+            return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+        target = (sender or "").strip()
+        act = (action or "").strip().lower()
+        if not target or act not in ("accept", "decline"):
+            return {"ok": False, "error": "Некорректные параметры заявки"}
+        try:
+            r = self._http_post(
+                f"{self._market_base()}/friends/respond",
+                json_body={"sender": target, "action": act},
+                headers=self._market_headers(),
+            )
+            if r.status_code == 401:
+                return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+            data = r.json()
+            if not data.get("ok"):
+                return {"ok": False, "error": data.get("error", "Ошибка обработки заявки")}
+            msg = data.get("message") or (
+                f"{target} добавлен в друзья" if act == "accept"
+                else f"Заявка от {target} отклонена"
+            )
+            return {"ok": True, "action": act, "sender": target, "message": msg}
         except Exception as exc:
             return {"ok": False, "error": f"Ошибка сети: {exc}"}
 

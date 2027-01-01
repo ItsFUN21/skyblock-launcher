@@ -8,6 +8,8 @@ let cachedQuests = [];
 let cachedAchievements = [];
 let cachedNetworkPlayers = [];
 let cachedNetworkFriends = [];
+let cachedIncomingRequests = [];
+let prevPendingFriendReqsCount = null;
 let cachedGifts = [];
 let activeProfileUsername = "";
 let activeProfileData = null;
@@ -811,6 +813,45 @@ async function joinNetworkFriend(player) {
   }
 }
 
+function renderFriendRequests(requests) {
+  const box = $("friendRequestsBox");
+  if (!box) return;
+  box.innerHTML = "";
+  if (!requests || !requests.length) {
+    box.classList.add("hidden");
+    return;
+  }
+  box.classList.remove("hidden");
+  const title = document.createElement("div");
+  title.className = "friend-req-title";
+  title.textContent = "Входящие заявки в друзья:";
+  box.appendChild(title);
+  requests.forEach((req) => {
+    const row = document.createElement("div");
+    row.className = "friend-req-row";
+    row.innerHTML = `
+      <strong>${escapeHtml(req.sender)}</strong>
+      <div class="actions">
+        <button class="btn primary btn-sm" data-acc="1" type="button">Принять</button>
+        <button class="btn danger btn-sm" data-dec="1" type="button">Отклонить</button>
+      </div>
+    `;
+    row.querySelector('[data-acc="1"]').onclick = async (e) => {
+      e.target.disabled = true;
+      const res = await window.pywebview.api.respond_friend_request(req.sender, "accept");
+      if (res && res.ok) { showToast(res.message); await loadNetworkPlayers(false); }
+      else showToast(res?.error || "Ошибка", true);
+    };
+    row.querySelector('[data-dec="1"]').onclick = async (e) => {
+      e.target.disabled = true;
+      const res = await window.pywebview.api.respond_friend_request(req.sender, "decline");
+      if (res && res.ok) { showToast(res.message); await loadNetworkPlayers(false); }
+      else showToast(res?.error || "Ошибка", true);
+    };
+    box.appendChild(row);
+  });
+}
+
 function renderFriends(friends) {
   const list = $("friendsList");
   if (!list) return;
@@ -893,8 +934,8 @@ function renderNetworkPlayersModal() {
       </div>
       <div class="actions">
         <button class="btn secondary btn-sm" data-profile="1" type="button">Профиль</button>
-        <button class="btn ${p.is_friend ? "secondary" : "primary"} btn-sm" data-friend-btn="1" type="button">
-          ${p.is_friend ? "В друзьях" : "+ Добавить"}
+        <button class="btn ${p.friendship_status === "none" || p.friendship_status === "incoming" ? "primary" : "secondary"} btn-sm" data-friend-btn="1" type="button" ${p.friendship_status === "outgoing" ? "disabled" : ""}>
+          ${p.friendship_status === "friend" ? "В друзьях" : p.friendship_status === "outgoing" ? "Заявка отправлена" : p.friendship_status === "incoming" ? "Принять" : "+ Добавить"}
         </button>
       </div>
     `;
@@ -904,9 +945,11 @@ function renderNetworkPlayersModal() {
     fBtn.onclick = async () => {
       fBtn.disabled = true;
       try {
-        const res = p.is_friend
+        const res = p.friendship_status === "friend"
           ? await window.pywebview.api.remove_network_friend(p.username)
-          : await window.pywebview.api.add_network_friend(p.username);
+          : p.friendship_status === "incoming"
+            ? await window.pywebview.api.respond_friend_request(p.username, "accept")
+            : await window.pywebview.api.add_network_friend(p.username);
         if (res && res.ok) {
           showToast(res.message);
           await loadNetworkPlayers(false);
@@ -937,6 +980,8 @@ async function loadNetworkPlayers(showErrors = false) {
 
     cachedNetworkPlayers = res.players || [];
     cachedNetworkFriends = res.friends || [];
+    cachedIncomingRequests = res.incoming_requests || [];
+    renderFriendRequests(cachedIncomingRequests);
 
     // Уведомляем, если кто-то из друзей только что открыл свой мир
     const nowInWorld = new Set(
@@ -990,6 +1035,11 @@ async function sendHeartbeatAndRefresh() {
         showToast("Тебе пришёл подарочный сундук! Открой раздел «Подарки».");
       }
       prevPendingGiftsCount = giftsCnt;
+      const reqCnt = Number(hb.pending_friend_requests_count || 0);
+      if (prevPendingFriendReqsCount !== null && reqCnt > prevPendingFriendReqsCount) {
+        showToast("Тебе пришла новая заявка в друзья!");
+      }
+      prevPendingFriendReqsCount = reqCnt;
     }
   } catch {
     // игнорируем временные сетевые сбои
@@ -1032,7 +1082,7 @@ function renderProfileModal(profile) {
   } else {
     interactions?.classList.remove("hidden");
     if (joinBtn) {
-      const canJoin = Boolean(profile.presence?.can_join && profile.presence?.radmin_ip);
+      const canJoin = Boolean(profile.is_friend && profile.presence?.can_join && profile.presence?.radmin_ip);
       joinBtn.classList.toggle("hidden", !canJoin);
       joinBtn.onclick = () =>
         joinNetworkFriend({
@@ -1043,14 +1093,22 @@ function renderProfileModal(profile) {
         });
     }
     if (friendBtn) {
+      const fs = profile.friendship_status || (profile.is_friend ? "friend" : "none");
       friendBtn.classList.remove("hidden");
-      friendBtn.textContent = profile.is_friend ? "Удалить из друзей" : "+ В друзья";
+      friendBtn.disabled = fs === "outgoing";
+      friendBtn.textContent =
+        fs === "friend" ? "Удалить из друзей"
+        : fs === "outgoing" ? "Заявка отправлена"
+        : fs === "incoming" ? "Принять заявку"
+        : "+ В друзья";
       friendBtn.onclick = async () => {
         friendBtn.disabled = true;
         try {
-          const res = profile.is_friend
+          const res = fs === "friend"
             ? await window.pywebview.api.remove_network_friend(profile.username)
-            : await window.pywebview.api.add_network_friend(profile.username);
+            : fs === "incoming"
+              ? await window.pywebview.api.respond_friend_request(profile.username, "accept")
+              : await window.pywebview.api.add_network_friend(profile.username);
           if (res && res.ok) {
             showToast(res.message);
             await Promise.all([loadNetworkPlayers(false), openProfileModal(profile.username)]);
