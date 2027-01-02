@@ -1,10 +1,13 @@
+import base64
 import gzip
 import io
 import json
+import os
 import shutil
 import struct
 import zlib
 from collections import Counter
+from datetime import datetime
 from pathlib import Path
 
 import nbtlib
@@ -26,8 +29,11 @@ ITEM_NAMES = {
     15: "Железная руда",
     16: "Угольная руда",
     17: "Древесина",
+    18: "Листва дуба",
     19: "Губка",
     20: "Стекло",
+    23: "Раздатчик",
+    29: "Липкий поршень",
     35: "Шерсть",
     45: "Кирпичи",
     47: "Книжная полка",
@@ -52,6 +58,7 @@ ITEM_NAMES = {
     121: "Эндерняк",
     122: "Яйцо дракона",
     130: "Сундук Края",
+    131: "Крюк",
     138: "Маяк",
     155: "Кварцевый блок",
     159: "Окрашенная глина",
@@ -82,6 +89,7 @@ ITEM_NAMES = {
     296: "Пшеница",
     297: "Хлеб",
     318: "Кремень",
+    320: "Жареная свинина",
     322: "Золотое яблоко",
     325: "Ведро",
     326: "Ведро воды",
@@ -98,9 +106,14 @@ ITEM_NAMES = {
     348: "Светопыль",
     351: "Краситель",
     352: "Кость",
+    354: "Торт",
     358: "Карта",
+    360: "Ломтик арбуза",
     361: "Семена тыквы",
     362: "Семена арбуза",
+    364: "Жареная говядина",
+    366: "Жареная курица",
+    367: "Гнилая плоть",
     368: "Жемчуг Края",
     369: "Огненный стержень",
     370: "Слеза гаста",
@@ -109,6 +122,9 @@ ITEM_NAMES = {
     383: "Яйцо призыва",
     384: "Пузырёк опыта",
     388: "Изумруд",
+    391: "Морковь",
+    392: "Картофель",
+    394: "Ядовитый картофель",
     397: "Голова / Череп",
     399: "Звезда Нижнего мира",
     403: "Зачарованная книга",
@@ -127,6 +143,57 @@ ITEM_NAMES = {
     2265: "Пластинка (ward)",
     2266: "Пластинка (11)",
     2267: "Пластинка (wait)",
+}
+
+ITEM_VARIANT_NAMES = {
+    (5, 1): "Еловые доски",
+    (5, 2): "Берёзовые доски",
+    (5, 3): "Доски из тропического дерева",
+    (6, 1): "Саженец ели",
+    (6, 2): "Саженец берёзы",
+    (6, 3): "Саженец тропического дерева",
+    (17, 1): "Древесина ели",
+    (17, 2): "Древесина берёзы",
+    (17, 3): "Древесина тропического дерева",
+    (18, 1): "Хвоя ели",
+    (18, 2): "Листва берёзы",
+    (18, 3): "Листва тропического дерева",
+    (98, 1): "Замшелый каменный кирпич",
+    (98, 2): "Потрескавшийся каменный кирпич",
+    (98, 3): "Резной каменный кирпич",
+    (263, 1): "Древесный уголь",
+    (322, 1): "Зачарованное золотое яблоко",
+    (351, 3): "Какао-бобы",
+    (351, 4): "Лазурит",
+    (397, 0): "Череп скелета",
+    (397, 1): "Череп визер-скелета",
+    (397, 2): "Голова зомби",
+    (397, 3): "Голова Стива",
+    (397, 4): "Голова крипера",
+    (383, 50): "Яйцо призыва: Крипер",
+    (383, 51): "Яйцо призыва: Скелет",
+    (383, 52): "Яйцо призыва: Паук",
+    (383, 54): "Яйцо призыва: Зомби",
+    (383, 55): "Яйцо призыва: Слизень",
+    (383, 56): "Яйцо призыва: Гаст",
+    (383, 57): "Яйцо призыва: Свинозомби",
+    (383, 58): "Яйцо призыва: Странник Края",
+    (383, 59): "Яйцо призыва: Пещерный паук",
+    (383, 60): "Яйцо призыва: Чешуйница",
+    (383, 61): "Яйцо призыва: Ифрит",
+    (383, 62): "Яйцо призыва: Лавовый куб",
+    (383, 65): "Яйцо призыва: Летучая мышь",
+    (383, 66): "Яйцо призыва: Ведьма",
+    (383, 90): "Яйцо призыва: Свинья",
+    (383, 91): "Яйцо призыва: Овца",
+    (383, 92): "Яйцо призыва: Корова",
+    (383, 93): "Яйцо призыва: Курица",
+    (383, 94): "Яйцо призыва: Спрут",
+    (383, 95): "Яйцо призыва: Волк",
+    (383, 96): "Яйцо призыва: Грибная корова",
+    (383, 98): "Яйцо призыва: Оцелот",
+    (383, 100): "Яйцо призыва: Лошадь",
+    (383, 120): "Яйцо призыва: Житель",
 }
 
 ENCHANT_NAMES = {
@@ -161,25 +228,17 @@ STACK_1_IDS = {
     276, 277, 278, 279, 282, 283, 284, 285, 286, 290, 291, 292, 293, 294,
     298, 299, 300, 301, 302, 303, 304, 305, 306, 307, 308, 309, 310, 311,
     312, 313, 314, 315, 316, 317, 324, 326, 327, 328, 329, 330, 333, 335,
-    342, 343, 346, 355, 358, 359, 373, 386, 387, 398, 403, 407, 408, 417,
-    418, 419, *range(2256, 2268),
+    342, 343, 346, 354, 355, 358, 359, 373, 386, 387, 398, 403, 407, 408,
+    417, 418, 419, *range(2256, 2268),
 }
 STACK_16_IDS = {323, 325, 332, 344, 368}
 
 
 def item_label(item_id: int, damage: int = 0) -> str:
-    if item_id == 397:
-        heads = {
-            0: "Череп скелета",
-            1: "Череп визер-скелета",
-            2: "Голова зомби",
-            3: "Голова Стива",
-            4: "Голова крипера",
-        }
-        return heads.get(damage, "Голова / Череп")
-    if item_id == 322 and damage == 1:
-        return "Зачарованное золотое яблоко"
-    return ITEM_NAMES.get(int(item_id), f"Предмет #{item_id}")
+    iid, dmg = int(item_id), int(damage)
+    if (iid, dmg) in ITEM_VARIANT_NAMES:
+        return ITEM_VARIANT_NAMES[(iid, dmg)]
+    return ITEM_NAMES.get(iid, f"Предмет #{iid}")
 
 
 def max_stack_for(item_id: int) -> int:
@@ -191,8 +250,8 @@ def max_stack_for(item_id: int) -> int:
 
 
 def tag_to_json(tag) -> str:
-    """Преобразует NBT Compound `tag` предмета в компактный JSON."""
-    if not tag:
+    """Сохраняет читаемые поля для UI и полный бинарный NBT Compound в _raw_z64."""
+    if not tag or len(tag) == 0:
         return ""
     out = {}
 
@@ -214,16 +273,37 @@ def tag_to_json(tag) -> str:
     if "RepairCost" in tag:
         out["RepairCost"] = int(tag["RepairCost"])
 
-    return json.dumps(out, ensure_ascii=False, sort_keys=True) if out else ""
+    buf = io.BytesIO()
+    nbtlib.File(dict(tag)).write(buf, byteorder="big")
+    out["_raw_z64"] = base64.b64encode(zlib.compress(buf.getvalue(), level=6)).decode("ascii")
+    return json.dumps(out, ensure_ascii=False, sort_keys=True)
 
+def _normalize_nbt_for_compare(nbt_json: str | None) -> str:
+    if not nbt_json:
+        return ""
+    try:
+        data = json.loads(nbt_json) if isinstance(nbt_json, str) else nbt_json
+        if isinstance(data, dict):
+            cleaned = {k: v for k, v in data.items() if k != "_raw_z64"}
+            if cleaned:
+                return json.dumps(cleaned, ensure_ascii=False, sort_keys=True)
+    except Exception:
+        pass
+    return str(nbt_json)
 
 def json_to_tag(nbt_json: str | None) -> Compound | None:
-    """Восстанавливает NBT Compound `tag` с точными типами TU19."""
+    """Восстанавливает точный NBT Compound (с fallback для старых лотов без _raw_z64)."""
     if not nbt_json:
         return None
     data = json.loads(nbt_json) if isinstance(nbt_json, str) else nbt_json
     if not isinstance(data, dict) or not data:
         return None
+
+    raw_z64 = data.get("_raw_z64")
+    if isinstance(raw_z64, str) and raw_z64:
+        raw = zlib.decompress(base64.b64decode(raw_z64))
+        parsed = nbtlib.File.parse(io.BytesIO(raw), byteorder="big")
+        return Compound(parsed.items()) if len(parsed) > 0 else None
 
     tag = Compound()
     for key in ("ench", "StoredEnchantments"):
@@ -316,7 +396,9 @@ def repack_save(save_path: Path, orig_ver: int, ver: int, entries: list[dict]):
     header = struct.pack("<IIHH", offset, len(entries), orig_ver, ver)
     unpacked = header + payloads + table
     compressed = zlib.compress(unpacked)
-    save_path.write_bytes(struct.pack("<II", 0, len(unpacked)) + compressed)
+    tmp = save_path.with_suffix(".ms.tmp")
+    tmp.write_bytes(struct.pack("<II", 0, len(unpacked)) + compressed)
+    os.replace(tmp, save_path)
 
 
 def parse_nbt(data: bytes) -> nbtlib.File:
@@ -347,9 +429,26 @@ def _save_path(game_dir: Path, world_folder: str) -> Path:
     return path
 
 
-def _backup_save(save_path: Path, backups_dir: Path, world_folder: str):
+def _backup_save(save_path: Path, backups_dir: Path, world_folder: str, max_backups: int = 5):
+    if not save_path.exists():
+        return
     backups_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(save_path, backups_dir / f"{world_folder}_last_backup.ms")
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    dst = backups_dir / f"{world_folder}_{stamp}.ms"
+    tmp = dst.with_suffix(".ms.tmp")
+    shutil.copy2(save_path, tmp)
+    os.replace(tmp, dst)
+
+    old_files = sorted(
+        backups_dir.glob(f"{world_folder}_*.ms"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    for old in old_files[max_backups:]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
 
 
 def _find_player_entry(entries: list[dict], player_uid: str) -> dict:
@@ -468,7 +567,7 @@ def add_item(
             if (
                 int(item["id"]) == item_id
                 and int(item.get("Damage", 0)) == damage
-                and tag_to_json(item.get("tag")) == target_nbt
+                and _normalize_nbt_for_compare(tag_to_json(item.get("tag"))) == _normalize_nbt_for_compare(target_nbt)
             ):
                 cur = int(item["Count"])
                 can_add = max_stack - cur
@@ -531,7 +630,7 @@ def remove_item(
         for idx, item in enumerate(inventory)
         if int(item["id"]) == item_id
         and int(item.get("Damage", 0)) == damage
-        and tag_to_json(item.get("tag")) == target_nbt
+        and _normalize_nbt_for_compare(tag_to_json(item.get("tag"))) == _normalize_nbt_for_compare(target_nbt)
     ]
 
     total_have = sum(int(inventory[idx]["Count"]) for idx in matching_indices)
@@ -559,7 +658,9 @@ def remove_item(
     repack_save(save_path, orig_ver, ver, entries)
     return _format_inventory(pnbt)
 
+
 _TEMPLATE_STATS_CACHE: dict[tuple[str, int, int], int] = {}
+_REGION_BLOCKS_CACHE: dict[tuple[str, str], tuple[int, dict[int, tuple[int, Counter]]]] = {}
 _DEFAULT_TEMPLATE_BLOCKS = 329
 
 
@@ -629,8 +730,8 @@ def _decode_tile_section(raw: bytes, off: int) -> tuple[int, Counter]:
     return bsize, counts
 
 
-def _count_world_blocks(entries: list[dict]) -> tuple[Counter, Counter]:
-    """Возвращает счётчики непустых блоков по ID для Overworld и Nether (без End)."""
+def _count_world_blocks(entries: list[dict], cache_key: str = "") -> tuple[Counter, Counter]:
+    """Возвращает счётчики непустых блоков для Overworld и Nether (с CRC32-кэшем регионов/чанков)."""
     ow: Counter = Counter()
     nether: Counter = Counter()
 
@@ -640,6 +741,18 @@ def _count_world_blocks(entries: list[dict]) -> tuple[Counter, Counter]:
             continue
         target = nether if name.startswith("DIM-1") else ow
         mcr = e["data"]
+        reg_crc = zlib.crc32(mcr)
+        ckey = (cache_key, name) if cache_key else None
+        cached = _REGION_BLOCKS_CACHE.get(ckey) if ckey else None
+
+        if cached and cached[0] == reg_crc:
+            for _, cnt in cached[1].values():
+                if cnt:
+                    target.update(cnt)
+            continue
+
+        prev_chunks = cached[1] if cached else {}
+        new_chunks: dict[int, tuple[int, Counter]] = {}
         for idx in range(1024):
             val = struct.unpack_from("<I", mcr, idx * 4)[0]
             if not val:
@@ -652,8 +765,16 @@ def _count_world_blocks(entries: list[dict]) -> tuple[Counter, Counter]:
             zlen = raw_len & 0x7FFFFFFF
             if pos + 8 + zlen > len(mcr):
                 continue
+            comp = mcr[pos + 8 : pos + 8 + zlen]
+            ch_crc = zlib.crc32(comp)
+            prev = prev_chunks.get(idx)
+            if prev and prev[0] == ch_crc:
+                new_chunks[idx] = prev
+                if prev[1]:
+                    target.update(prev[1])
+                continue
             try:
-                dec = zlib.decompress(mcr[pos + 8 : pos + 8 + zlen])
+                dec = zlib.decompress(comp)
                 raw = _rle_decompress(dec) if is_rle else dec
             except Exception:
                 continue
@@ -661,10 +782,13 @@ def _count_world_blocks(entries: list[dict]) -> tuple[Counter, Counter]:
                 continue
             bs1, c1 = _decode_tile_section(raw, 26)
             _, c2 = _decode_tile_section(raw, 30 + bs1)
-            if c1:
-                target.update(c1)
-            if c2:
-                target.update(c2)
+            combined = c1 + c2
+            new_chunks[idx] = (ch_crc, combined)
+            if combined:
+                target.update(combined)
+
+        if ckey:
+            _REGION_BLOCKS_CACHE[ckey] = (reg_crc, new_chunks)
 
     return ow, nether
 
@@ -679,7 +803,7 @@ def _get_template_baseline_blocks() -> int:
         key = (str(tpl_path), st.st_mtime_ns, st.st_size)
         if key not in _TEMPLATE_STATS_CACHE:
             _, _, tentries = unpack_save(tpl_path)
-            ow, nether = _count_world_blocks(tentries)
+            ow, nether = _count_world_blocks(tentries, cache_key=str(tpl_path))
             _TEMPLATE_STATS_CACHE[key] = sum(ow.values()) + sum(nether.values())
         return _TEMPLATE_STATS_CACHE[key]
     except Exception:
@@ -694,26 +818,29 @@ def _detect_achievements(
     ow: Counter,
     nether: Counter,
     inv_items: list,
+    granted_counts: dict[int, int] | None = None,
 ) -> list[str]:
     """Определяет выполненные достижения по миру, инвентарю и EnderItems."""
     all_blocks = ow + nether
-    item_ids: set[int] = set()
+    item_counts: Counter = Counter()
     has_enchanted_weapon = False
 
     for item in inv_items:
         iid = int(item.get("id", 0))
-        item_ids.add(iid)
+        item_counts[iid] += max(1, int(item.get("Count", 1)))
         if iid in (267, 268, 272, 276, 283):
             tag = item.get("tag")
             if tag and "ench" in tag and len(tag["ench"]) > 0:
                 has_enchanted_weapon = True
 
+    granted = granted_counts or {}
+
     def has_item(*ids: int) -> bool:
-        return any(i in item_ids for i in ids)
+        return any(item_counts.get(i, 0) > 0 for i in ids)
 
     achieved: list[str] = []
 
-    if days > 0 or xp > 0 or blocks_placed > 0 or bool(item_ids):
+    if days > 0 or xp > 0 or blocks_placed > 0 or bool(item_counts):
         achieved.append("openInventory")
     if has_item(17, 5, 280) or ow.get(5, 0) > 0 or ow.get(58, 0) > 0:
         achieved.append("mineWood")
@@ -740,23 +867,12 @@ def _detect_achievements(
         achieved.append("onARail")
     if has_item(268, 272, 267, 283, 276):
         achieved.append("buildSword")
-    if has_item(367, 352, 262, 289, 287, 375, 368, 369):
-        achieved.append("killEnemy")
     if has_item(334, 363, 364):
         achieved.append("killCow")
-    if has_item(329):
-        achieved.append("flyPig")
     if has_item(261) and has_item(262):
         achieved.append("snipeSkeleton")
-    if has_item(264, 57, 276, 277, 278, 279, 293, 310, 311, 312, 313, 84, 116) or all_blocks.get(57, 0) > 0 or all_blocks.get(116, 0) > 0:
-        achieved.append("diamonds")
-    # Проверяем портал только в Overworld, чтобы стартовый портал в Аду не засчитывался сразу
     if ow.get(90, 0) > 0:
         achieved.append("portal")
-    if has_item(370):
-        achieved.append("ghast")
-    if has_item(369, 377):
-        achieved.append("blazeRod")
     if has_item(373, 379) or all_blocks.get(117, 0) > 0:
         achieved.append("potion")
     if has_item(121, 122) or ow.get(121, 0) > 0 or ow.get(122, 0) > 0:
@@ -769,11 +885,26 @@ def _detect_achievements(
         achieved.append("overkill")
     if has_item(47) or all_blocks.get(47, 0) > 0:
         achieved.append("bookcase")
+    if has_item(367, 352, 262, 289, 287, 375, 368, 369):
+        achieved.append("killEnemy")
+    if has_item(329):
+        achieved.append("flyPig")
+    if has_item(264, 57, 276, 277, 278, 279, 293, 310, 311, 312, 313, 84, 116) or all_blocks.get(57,0) > 0 or all_blocks.get(116, 0) > 0:
+        achieved.append("diamonds")
+    if has_item(370):
+        achieved.append("ghast")
+    if has_item(369, 377):
+        achieved.append("blazeRod")
 
     return achieved
 
 
-def read_world_stats(game_dir: Path, world_folder: str, player_uid: str | None = None) -> dict:
+def read_world_stats(
+    game_dir: Path,
+    world_folder: str,
+    player_uid: str | None = None,
+    granted_counts: dict[int, int] | None = None,
+) -> dict:
     """Читает сутки, опыт, поставленные блоки (относительно шаблона) и достижения."""
     save_path = _save_path(game_dir, world_folder)
     _, _, entries = unpack_save(save_path)
@@ -799,13 +930,20 @@ def read_world_stats(game_dir: Path, world_folder: str, player_uid: str | None =
             inv_items.extend(pnbt.get("Inventory", []))
             inv_items.extend(pnbt.get("EnderItems", []))
 
-    ow, nether = _count_world_blocks(entries)
+    ow, nether = _count_world_blocks(entries, cache_key=str(save_path))
     total_blocks = sum(ow.values()) + sum(nether.values())
     baseline_blocks = _get_template_baseline_blocks()
     blocks_placed = max(0, total_blocks - baseline_blocks)
 
     achievements = _detect_achievements(
-        days, xp, xp_level, blocks_placed, ow, nether, inv_items
+        days,
+        xp,
+        xp_level,
+        blocks_placed,
+        ow,
+        nether,
+        inv_items,
+        granted_counts=granted_counts,
     )
 
     return {

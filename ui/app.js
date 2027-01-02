@@ -24,7 +24,7 @@ let isAutoSyncBusy = false;
 let isUpdatingApp = false;
 let isProfileActionBusy = false;
 let isGiftOpenBusy = false;
-let radminNetworkInfo = { name: "skyblock_legacy", password: "sky12345678" };
+let radminNetworkInfo = { name: "", password: "" };
 let appUpdateInfo = {
   localVersion: "",
   localChangelog: "",
@@ -87,9 +87,6 @@ const ACHIEVEMENT_DESCRIPTIONS = {
   bookcase: "Скрафти книжную полку и держи её в инвентаре или поставь на острове.",
 };
 
-// --- Текстуры Minecraft (включая подсолнух для монет) ---
-const TEX_BASE =
-  "https://raw.githubusercontent.com/InventivetalentDev/minecraft-assets/1.12.2/assets/minecraft/textures/";
 
 const SUNFLOWER_FALLBACK =
   "data:image/svg+xml;utf8," +
@@ -103,7 +100,6 @@ const SUNFLOWER_FALLBACK =
       <rect x="6" y="6" width="4" height="4" fill="#451a03"/>
     </svg>`
   );
-const SUNFLOWER_URL = `${TEX_BASE}blocks/double_plant_sunflower_front.png`;
 
 const ITEM_TEXTURES = {
   "1": "blocks/stone.png",
@@ -128,8 +124,14 @@ const ITEM_TEXTURES = {
   "17:1": "blocks/log_spruce.png",
   "17:2": "blocks/log_birch.png",
   "17:3": "blocks/log_jungle.png",
+  "18": "blocks/leaves_oak.png",
+  "18:1": "blocks/leaves_spruce.png",
+  "18:2": "blocks/leaves_birch.png",
+  "18:3": "blocks/leaves_jungle.png",
   "19": "blocks/sponge.png",
   "20": "blocks/glass.png",
+  "23": "blocks/dispenser_front_horizontal.png",
+  "29": "blocks/piston_top_sticky.png",
   "35": "blocks/wool_colored_white.png",
   "45": "blocks/brick.png",
   "47": "blocks/bookshelf.png",
@@ -156,6 +158,7 @@ const ITEM_TEXTURES = {
   "120": "blocks/endframe_top.png",
   "121": "blocks/end_stone.png",
   "122": "blocks/dragon_egg.png",
+  "131": "blocks/trip_wire_source.png",
   "138": "blocks/beacon.png",
   "155": "blocks/quartz_block_side.png",
   "170": "blocks/hay_block_side.png",
@@ -169,6 +172,7 @@ const ITEM_TEXTURES = {
   "261": "items/bow_standby.png",
   "262": "items/arrow.png",
   "263": "items/coal.png",
+  "263:1": "items/charcoal.png",
   "264": "items/diamond.png",
   "265": "items/iron_ingot.png",
   "266": "items/gold_ingot.png",
@@ -185,6 +189,7 @@ const ITEM_TEXTURES = {
   "296": "items/wheat.png",
   "297": "items/bread.png",
   "318": "items/flint.png",
+  "320": "items/porkchop_cooked.png",
   "322": "items/apple_golden.png",
   "325": "items/bucket_empty.png",
   "326": "items/bucket_water.png",
@@ -202,9 +207,14 @@ const ITEM_TEXTURES = {
   "351:3": "items/dye_powder_brown.png",
   "351:4": "items/dye_powder_blue.png",
   "352": "items/bone.png",
+  "354": "items/cake.png",
   "358": "items/map_filled.png",
+  "360": "items/melon.png",
   "361": "items/seeds_pumpkin.png",
   "362": "items/seeds_melon.png",
+  "364": "items/beef_cooked.png",
+  "366": "items/chicken_cooked.png",
+  "367": "items/rotten_flesh.png",
   "368": "items/ender_pearl.png",
   "369": "items/blaze_rod.png",
   "370": "items/ghast_tear.png",
@@ -213,6 +223,9 @@ const ITEM_TEXTURES = {
   "383": "items/spawn_egg.png",
   "384": "items/experience_bottle.png",
   "388": "items/emerald.png",
+  "391": "items/carrot.png",
+  "392": "items/potato.png",
+  "394": "items/potato_poisonous.png",
   "397": "items/skull_skeleton.png",
   "397:0": "items/skull_skeleton.png",
   "397:1": "items/skull_wither.png",
@@ -248,43 +261,90 @@ const FALLBACK_ICON_SVG =
     </svg>`
   );
 
-function getItemIconUrl(itemId, damage = 0) {
-  const key = `${itemId}:${damage}`;
-  const rel = ITEM_TEXTURES[key] || ITEM_TEXTURES[String(itemId)];
-  return rel ? `${TEX_BASE}${rel}` : FALLBACK_ICON_SVG;
-}
 
 function isEnchantedItem(itemId, damage, nbtJson) {
-  return (
-    Boolean(nbtJson) ||
+  if (
     Number(itemId) === 403 ||
     (Number(itemId) === 322 && Number(damage) === 1) ||
     Number(itemId) === 399
-  );
+  ) {
+    return true;
+  }
+  if (!nbtJson) return false;
+  try {
+    const tag = typeof nbtJson === "string" ? JSON.parse(nbtJson) : nbtJson;
+    if (!tag || typeof tag !== "object") return false;
+    return (
+      (Array.isArray(tag.ench) && tag.ench.length > 0) ||
+      (Array.isArray(tag.StoredEnchantments) && tag.StoredEnchantments.length > 0)
+    );
+  } catch {
+    return false;
+  }
+}
+
+const TEX_BASE = "./assets/textures/";
+const TEX_CDN_BASE =
+  "https://raw.githubusercontent.com/InventivetalentDev/minecraft-assets/1.12.2/assets/minecraft/textures/";
+
+const SUNFLOWER_REL = "blocks/double_plant_sunflower_front.png";
+const SUNFLOWER_URL = `${TEX_BASE}${SUNFLOWER_REL}`;
+
+function handleTexError(img, rel, fallback) {
+  if (!img.dataset.cdnTried && rel) {
+    img.dataset.cdnTried = "1";
+    img.src = `${TEX_CDN_BASE}${rel}`;
+    return;
+  }
+  img.onerror = null;
+  img.src = fallback;
+}
+
+async function callApi(method, ...args) {
+  const api = window.pywebview?.api;
+  if (!api || typeof api[method] !== "function") {
+    return { ok: false, error: `Метод API недоступен: ${method}` };
+  }
+  const res = await api[method](...args);
+  if (res && res.auth_required) {
+    currentConfig.username = "";
+    setAuthMode("login");
+    showAuthOverlay(true);
+  }
+  return res;
+}
+
+function getItemTextureRel(itemId, damage = 0) {
+  const key = `${itemId}:${damage}`;
+  return ITEM_TEXTURES[key] || ITEM_TEXTURES[String(itemId)] || "";
+}
+
+function getItemIconUrl(itemId, damage = 0) {
+  const rel = getItemTextureRel(itemId, damage);
+  return rel ? `${TEX_BASE}${rel}` : FALLBACK_ICON_SVG;
 }
 
 function renderItemIconHtml(itemId, damage = 0, nbtJson = "") {
-  const url = getItemIconUrl(itemId, damage);
+  const rel = getItemTextureRel(itemId, damage);
+  const url = rel ? `${TEX_BASE}${rel}` : FALLBACK_ICON_SVG;
   const glint = isEnchantedItem(itemId, damage, nbtJson);
   return `
     <div class="item-icon-box${glint ? " enchanted" : ""}">
       <img class="item-icon-img" src="${url}" alt="" loading="lazy"
-           onerror="this.onerror=null;this.src='${FALLBACK_ICON_SVG}';" />
+           onerror="handleTexError(this, '${rel}', '${FALLBACK_ICON_SVG}')" />
     </div>
   `;
 }
 
 function renderCoinIconHtml(small = true) {
-  return `<img class="coin-icon${small ? " sm" : ""}" src="${SUNFLOWER_URL}" alt="" onerror="this.onerror=null;this.src='${SUNFLOWER_FALLBACK}';" />`;
+  return `<img class="coin-icon${small ? " sm" : ""}" src="${SUNFLOWER_URL}" alt="" onerror="handleTexError(this, '${SUNFLOWER_REL}', '${SUNFLOWER_FALLBACK}')" />`;
 }
 
 function initCoinIcons() {
   document.querySelectorAll(".coin-icon").forEach((img) => {
+    img.dataset.cdnTried = "";
+    img.onerror = () => handleTexError(img, SUNFLOWER_REL, SUNFLOWER_FALLBACK);
     img.src = SUNFLOWER_URL;
-    img.onerror = () => {
-      img.onerror = null;
-      img.src = SUNFLOWER_FALLBACK;
-    };
   });
 }
 
@@ -531,11 +591,10 @@ function renderSkinsModalGrid() {
     `;
 
     actions.querySelector('[data-equip="1"]').onclick = async () => {
-      const res = await window.pywebview.api.equip_skin(skin.filename);
+      const res = await callApi("equip_skin", skin.filename);
       if (res.ok) {
         currentConfig.selected_skin = res.selected_skin;
-        setWorldMode(Boolean(cfg.online_mode), false);
-  renderMainSkinPreview();
+        renderMainSkinPreview();
         renderSkinsModalGrid();
         showToast(res.message);
       } else {
@@ -544,7 +603,7 @@ function renderSkinsModalGrid() {
     };
 
     actions.querySelector('[data-del="1"]').onclick = async () => {
-      const res = await window.pywebview.api.delete_skin(skin.filename);
+      const res = await callApi("delete_skin", skin.filename);
       if (res.ok) {
         loadedSkins = res.skins || [];
         currentConfig.selected_skin = res.selected_skin || "";
@@ -564,7 +623,7 @@ function renderSkinsModalGrid() {
 }
 
 async function loadSkins() {
-  const res = await window.pywebview.api.list_skins();
+  const res = await callApi("list_skins");
   if (res && res.ok) {
     loadedSkins = res.skins || [];
     if (res.selected_skin !== undefined) {
@@ -579,7 +638,7 @@ async function handleUploadSkin() {
   const btn = $("uploadSkinBtn");
   if (btn) btn.disabled = true;
   try {
-    const res = await window.pywebview.api.upload_skin();
+    const res = await callApi("upload_skin");
     if (res && res.ok) {
       loadedSkins = res.skins || [];
       renderSkinsModalGrid();
@@ -745,17 +804,50 @@ function applyConfigToUI(res) {
   const accEl = $("accountUsername");
   if (accEl) accEl.textContent = cfg.username || "—";
 
+  setWorldMode(Boolean(cfg.online_mode), false);
   renderMainSkinPreview();
 }
 
 function updateRadminNetworkBanner() {
   const nameEl = $("radminNetName");
   const passEl = $("radminNetPass");
+  const modalNet = $("networkPlayersNetName");
   if (nameEl && radminNetworkInfo?.name) nameEl.textContent = radminNetworkInfo.name;
   if (passEl && radminNetworkInfo?.password) passEl.textContent = radminNetworkInfo.password;
+  if (modalNet && radminNetworkInfo?.name) modalNet.textContent = radminNetworkInfo.name;
+}
+
+function applyCratesConfig(crates, chances) {
+  if (crates?.common) {
+    if ($("commonCratePrice")) $("commonCratePrice").textContent = String(crates.common.price);
+    if ($("giftOptCommon")) {
+      $("giftOptCommon").textContent = `${crates.common.title} (${crates.common.price} монет)`;
+    }
+  }
+  if (crates?.ender) {
+    if ($("enderCratePrice")) $("enderCratePrice").textContent = String(crates.ender.price);
+    if ($("giftOptEnder")) {
+      $("giftOptEnder").textContent = `${crates.ender.title} (${crates.ender.price} монет)`;
+    }
+  }
+  if (chances?.common) {
+    const leg = Math.round((chances.common.legendary || 0) * 100);
+    const epic = Math.round((chances.common.epic || 0) * 100);
+    const norm = Math.max(0, 100 - leg - epic);
+    if ($("commonChanceNormal")) $("commonChanceNormal").textContent = `${norm}%`;
+    if ($("commonChanceEpic")) $("commonChanceEpic").textContent = `${epic}%`;
+    if ($("commonChanceLeg")) $("commonChanceLeg").textContent = `${leg}%`;
+  }
+  if (chances?.ender) {
+    const leg = Math.round((chances.ender.legendary || 0) * 100);
+    const norm = Math.max(0, 100 - leg);
+    if ($("enderChanceNormal")) $("enderChanceNormal").textContent = `${norm}%`;
+    if ($("enderChanceLeg")) $("enderChanceLeg").textContent = `${leg}%`;
+  }
 }
 
 async function copyText(text, label) {
+  if (!text) return;
   try {
     await navigator.clipboard.writeText(text);
     showToast(`${label} скопировано`);
@@ -765,7 +857,7 @@ async function copyText(text, label) {
 }
 
 async function loadConfig() {
-  const res = await window.pywebview.api.get_config();
+  const res = await callApi("get_config");
   if (res && res.ok) {
     applyConfigToUI(res);
   } else if (res?.error) {
@@ -774,7 +866,7 @@ async function loadConfig() {
 }
 
 async function handleChooseGameDir() {
-  const res = await window.pywebview.api.choose_game_dir();
+  const res = await callApi("choose_game_dir");
   if (res && res.ok) {
     applyConfigToUI(res);
     showToast(`Папка выбрана: ${res.game_dir}`);
@@ -801,11 +893,13 @@ function setWorldMode(isOnline, persist = false) {
 }
 
 async function handleLaunchGame() {
-  const res = await window.pywebview.api.launch_game(launchOnlineMode);
+  const res = await callApi("launch_game", launchOnlineMode);
   if (res && res.ok) {
     showToast(res.message || "Игра запускается...");
-    setTimeout(() => sendHeartbeatAndRefresh(),
-      loadSocialTab(), 3500);
+    setTimeout(() => {
+      sendHeartbeatAndRefresh();
+      loadSocialTab();
+    }, 3500);
   } else {
     showToast(res?.error || "Не удалось запустить игру", true);
   }
@@ -819,11 +913,13 @@ async function joinNetworkFriend(player) {
   }
   const port = Number(player.host_port || 25565);
   const target = port !== 25565 ? `${player.radmin_ip}:${port}` : player.radmin_ip;
-  const res = await window.pywebview.api.join_friend(target, player.username);
+  const res = await callApi("join_friend", target, player.username);
   if (res && res.ok) {
     showToast(res.message);
-    setTimeout(() => sendHeartbeatAndRefresh(),
-      loadSocialTab(), 3500);
+    setTimeout(() => {
+      sendHeartbeatAndRefresh();
+      loadSocialTab();
+    }, 3500);
   } else {
     showToast(res?.error || "Не удалось подключиться", true);
   }
@@ -854,15 +950,23 @@ function renderFriendRequests(requests) {
     `;
     row.querySelector('[data-acc="1"]').onclick = async (e) => {
       e.target.disabled = true;
-      const res = await window.pywebview.api.respond_friend_request(req.sender, "accept");
-      if (res && res.ok) { showToast(res.message); await loadNetworkPlayers(false); }
-      else showToast(res?.error || "Ошибка", true);
+      const res = await callApi("respond_friend_request", req.sender, "accept");
+      if (res && res.ok) {
+        showToast(res.message);
+        await loadNetworkPlayers(false);
+      } else {
+        showToast(res?.error || "Ошибка", true);
+      }
     };
     row.querySelector('[data-dec="1"]').onclick = async (e) => {
       e.target.disabled = true;
-      const res = await window.pywebview.api.respond_friend_request(req.sender, "decline");
-      if (res && res.ok) { showToast(res.message); await loadNetworkPlayers(false); }
-      else showToast(res?.error || "Ошибка", true);
+      const res = await callApi("respond_friend_request", req.sender, "decline");
+      if (res && res.ok) {
+        showToast(res.message);
+        await loadNetworkPlayers(false);
+      } else {
+        showToast(res?.error || "Ошибка", true);
+      }
     };
     box.appendChild(row);
   });
@@ -906,7 +1010,7 @@ function renderFriends(friends) {
     row.querySelector('[data-join="1"]').onclick = () => joinNetworkFriend(f);
     row.querySelector('[data-profile="1"]').onclick = () => openProfileModal(f.username);
     row.querySelector('[data-remove="1"]').onclick = async () => {
-      const res = await window.pywebview.api.remove_network_friend(f.username);
+      const res = await callApi("remove_network_friend", f.username);
       if (res && res.ok) {
         showToast(res.message);
         await loadNetworkPlayers(false);
@@ -962,10 +1066,10 @@ function renderNetworkPlayersModal() {
       fBtn.disabled = true;
       try {
         const res = p.friendship_status === "friend"
-          ? await window.pywebview.api.remove_network_friend(p.username)
+          ? await callApi("remove_network_friend", p.username)
           : p.friendship_status === "incoming"
-            ? await window.pywebview.api.respond_friend_request(p.username, "accept")
-            : await window.pywebview.api.add_network_friend(p.username);
+            ? await callApi("respond_friend_request", p.username, "accept")
+            : await callApi("add_network_friend", p.username);
         if (res && res.ok) {
           showToast(res.message);
           await loadNetworkPlayers(false);
@@ -983,9 +1087,9 @@ function renderNetworkPlayersModal() {
 async function loadNetworkPlayers(showErrors = false) {
   if (!currentConfig.username || $("authOverlay")?.classList.contains("open")) return;
   try {
-    const res = await window.pywebview.api.get_network_players();
+    const res = await callApi("get_network_players");
     if (!res || !res.ok) {
-      if (showErrors && res?.error) showToast(res.error, true);
+      if (showErrors && res?.error && !res.auth_required) showToast(res.error, true);
       return;
     }
 
@@ -999,7 +1103,6 @@ async function loadNetworkPlayers(showErrors = false) {
     cachedIncomingRequests = res.incoming_requests || [];
     renderFriendRequests(cachedIncomingRequests);
 
-    // Уведомляем, если кто-то из друзей только что открыл свой мир
     const nowInWorld = new Set(
       cachedNetworkFriends.filter((f) => f.can_join).map((f) => f.username)
     );
@@ -1042,7 +1145,7 @@ function closeNetworkPlayersModal() {
 async function sendHeartbeatAndRefresh() {
   if (!currentConfig.username || $("authOverlay")?.classList.contains("open")) return;
   try {
-    const hb = await window.pywebview.api.send_heartbeat();
+    const hb = await callApi("send_heartbeat");
     if (hb && hb.ok) {
       if (hb.radmin) applyRadminStatusToPill(hb.radmin);
       const giftsCnt = Number(hb.pending_gifts_count || 0);
@@ -1121,10 +1224,10 @@ function renderProfileModal(profile) {
         friendBtn.disabled = true;
         try {
           const res = fs === "friend"
-            ? await window.pywebview.api.remove_network_friend(profile.username)
+            ? await callApi("remove_network_friend", profile.username)
             : fs === "incoming"
-              ? await window.pywebview.api.respond_friend_request(profile.username, "accept")
-              : await window.pywebview.api.add_network_friend(profile.username);
+              ? await callApi("respond_friend_request", profile.username, "accept")
+              : await callApi("add_network_friend", profile.username);
           if (res && res.ok) {
             showToast(res.message);
             await Promise.all([loadNetworkPlayers(false), openProfileModal(profile.username)]);
@@ -1149,9 +1252,9 @@ async function openProfileModal(username) {
   modal.classList.add("open");
   modal.setAttribute("aria-hidden", "false");
 
-  const res = await window.pywebview.api.get_player_profile(username);
+  const res = await callApi("get_player_profile", username);
   if (!res || !res.ok) {
-    showToast(res?.error || "Не удалось загрузить профиль", true);
+    if (!res?.auth_required) showToast(res?.error || "Не удалось загрузить профиль", true);
     closeProfileModal();
     return;
   }
@@ -1176,9 +1279,9 @@ async function handleTransferCoins() {
   const btn = $("transferCoinsBtn");
   if (btn) btn.disabled = true;
   try {
-    const res = await window.pywebview.api.transfer_coins(activeProfileUsername, amount);
+    const res = await callApi("transfer_coins", activeProfileUsername, amount);
     if (!res || !res.ok) {
-      showToast(res?.error || "Ошибка перевода", true);
+      if (!res?.auth_required) showToast(res?.error || "Ошибка перевода", true);
       return;
     }
     $("transferAmountInput").value = "";
@@ -1201,9 +1304,9 @@ async function handleSendCrateGift() {
   const btn = $("sendCrateGiftBtn");
   if (btn) btn.disabled = true;
   try {
-    const res = await window.pywebview.api.gift_crate(activeProfileUsername, crateType, message);
+    const res = await callApi("gift_crate", activeProfileUsername, crateType, message);
     if (!res || !res.ok) {
-      showToast(res?.error || "Не удалось отправить подарок", true);
+      if (!res?.auth_required) showToast(res?.error || "Не удалось отправить подарок", true);
       return;
     }
     $("giftMessageInput").value = "";
@@ -1254,9 +1357,9 @@ function renderGiftsModalList() {
       btn.disabled = true;
       btn.innerHTML = `<span class="spinner"></span>`;
       try {
-        const res = await window.pywebview.api.open_crate_gift(g.id);
+        const res = await callApi("open_crate_gift", g.id);
         if (!res || !res.ok) {
-          showToast(res?.error || "Не удалось открыть подарок", true);
+          if (!res?.auth_required) showToast(res?.error || "Не удалось открыть подарок", true);
           return;
         }
         closeGiftsModal();
@@ -1271,13 +1374,13 @@ function renderGiftsModalList() {
 }
 
 async function loadGifts(showError = false) {
-  const res = await window.pywebview.api.get_crate_gifts();
+  const res = await callApi("get_crate_gifts");
   if (res && res.ok) {
     cachedGifts = res.gifts || [];
     prevPendingGiftsCount = cachedGifts.length;
     updateGiftsBadge(cachedGifts.length);
     renderGiftsModalList();
-  } else if (showError && res?.error) {
+  } else if (showError && res?.error && !res.auth_required) {
     showToast(res.error, true);
   }
 }
@@ -1358,8 +1461,8 @@ function renderSocialEvents(events) {
 
 async function loadSocialTab() {
   const [lbRes, evRes] = await Promise.all([
-    window.pywebview.api.get_leaderboard(),
-    window.pywebview.api.get_social_events(),
+    callApi("get_leaderboard"),
+    callApi("get_social_events"),
   ]);
   if (lbRes && lbRes.ok) renderLeaderboard(lbRes.leaderboard);
   if (evRes && evRes.ok) renderSocialEvents(evRes.events);
@@ -1370,8 +1473,8 @@ function showMcTooltip(e, item) {
   const tip = $("mcTooltip");
   if (!tip) return;
   tip.innerHTML = `
-    <div class="mc-tooltip-title">${item.name}${item.count > 1 ? ` ×${item.count}` : ""}</div>
-    ${item.nbt_summary ? `<div class="mc-tooltip-ench">${item.nbt_summary}</div>` : ""}
+    <div class="mc-tooltip-title">${escapeHtml(item.name)}${item.count > 1 ? ` ×${item.count}` : ""}</div>
+    ${item.nbt_summary ? `<div class="mc-tooltip-ench">${escapeHtml(item.nbt_summary)}</div>` : ""}
     <div class="mc-tooltip-sub">Нажми, чтобы выставить на рынок</div>
   `;
   tip.classList.add("show");
@@ -1387,10 +1490,10 @@ function showAchievementTooltip(e, achievement) {
     "Выполни условие достижения на острове Skyblock.";
   const statusText = achievement.claimed ? "Получено" : "Не выполнено";
   tip.innerHTML = `
-    <div class="mc-tooltip-title">${achievement.title}</div>
-    <div class="mc-tooltip-desc">${desc}</div>
+    <div class="mc-tooltip-title">${escapeHtml(achievement.title)}</div>
+    <div class="mc-tooltip-desc">${escapeHtml(desc)}</div>
     <div class="mc-tooltip-sub${achievement.claimed ? " ok" : ""}">
-      Награда: +${achievement.reward} монет · ${statusText}
+      Награда: +${escapeHtml(achievement.reward)} монет · ${statusText}
     </div>
   `;
   tip.classList.add("show");
@@ -1478,7 +1581,7 @@ function createMcSlotElement(item, placeholderText = "") {
 
   if (!item) {
     if (placeholderText) {
-      slot.innerHTML = `<span class="mc-armor-placeholder">${placeholderText}</span>`;
+      slot.innerHTML = `<span class="mc-armor-placeholder">${escapeHtml(placeholderText)}</span>`;
     }
     return slot;
   }
@@ -1488,10 +1591,11 @@ function createMcSlotElement(item, placeholderText = "") {
     slot.classList.add("enchanted");
   }
 
-  const iconUrl = getItemIconUrl(item.id, item.damage);
+  const rel = getItemTextureRel(item.id, item.damage);
+  const iconUrl = rel ? `${TEX_BASE}${rel}` : FALLBACK_ICON_SVG;
   slot.innerHTML = `
     <img class="mc-slot-img" src="${iconUrl}" alt=""
-         onerror="this.onerror=null;this.src='${FALLBACK_ICON_SVG}';" />
+         onerror="handleTexError(this, '${rel}', '${FALLBACK_ICON_SVG}')" />
     ${item.count > 1 ? `<span class="mc-slot-count">${item.count}</span>` : ""}
   `;
 
@@ -1545,7 +1649,7 @@ async function syncSkyblockInventory() {
     return;
   }
 
-  const worldsRes = await window.pywebview.api.list_worlds();
+  const worldsRes = await callApi("list_worlds");
   if (!worldsRes.ok) {
     renderMinecraftInventory([]);
     if (hint) hint.textContent = worldsRes.error;
@@ -1564,7 +1668,7 @@ async function syncSkyblockInventory() {
   activeWorldFolder = sb.folder;
   activePlayerUid = sb.default_player || sb.players[0];
 
-  const invRes = await window.pywebview.api.get_world_inventory(activeWorldFolder, activePlayerUid);
+  const invRes = await callApi("get_world_inventory", activeWorldFolder, activePlayerUid);
   if (invRes.ok) {
     renderMinecraftInventory(invRes.items || []);
     if (hint) {
@@ -1627,7 +1731,8 @@ async function handleConfirmSell() {
   const btn = $("sellConfirmBtn");
   btn.disabled = true;
   try {
-    const res = await window.pywebview.api.market_sell_item(
+    const res = await callApi(
+      "market_sell_item",
       activeWorldFolder,
       activePlayerUid,
       pendingSellItem.id,
@@ -1641,7 +1746,7 @@ async function handleConfirmSell() {
       showToast(res.message);
       syncSkyblockInventory();
       loadMarket();
-    } else {
+    } else if (!res.auth_required) {
       showToast(res.error, true);
     }
   } finally {
@@ -1718,8 +1823,8 @@ function renderDeliveryModalList() {
       <div class="list-item-main">
         ${renderItemIconHtml(d.item_id, d.damage, d.nbt_json)}
         <div>
-          <strong>${d.item_name}</strong> <span class="hint">×${d.count}</span>
-          ${d.nbt_summary ? `<div class="hint" style="color:#c084fc;">${d.nbt_summary}</div>` : ""}
+          <strong>${escapeHtml(d.item_name)}</strong> <span class="hint">×${d.count}</span>
+          ${d.nbt_summary ? `<div class="hint" style="color:#c084fc;">${escapeHtml(d.nbt_summary)}</div>` : ""}
         </div>
       </div>
       <button class="btn secondary" data-claim-one="1" type="button" ${isDeliveryBusy ? "disabled" : ""}>Забрать</button>
@@ -1738,7 +1843,8 @@ function renderDeliveryModalList() {
           showToast("Сначала зайди в мир Skyblock один раз, чтобы создался профиль", true);
           return;
         }
-        const claimRes = await window.pywebview.api.market_claim_delivery(
+        const claimRes = await callApi(
+          "market_claim_delivery",
           d.id,
           activeWorldFolder,
           activePlayerUid,
@@ -1752,7 +1858,7 @@ function renderDeliveryModalList() {
           await loadMarket();
           await syncSkyblockInventory();
           loadQuests();
-        } else {
+        } else if (!claimRes.auth_required) {
           showToast(claimRes.error, true);
         }
       } finally {
@@ -1781,18 +1887,14 @@ function closeDeliveryModal() {
 }
 
 async function loadMarket() {
-  const res = await window.pywebview.api.market_status();
+  const res = await callApi("market_status");
   if (!res.ok) {
-    if (res.auth_required) {
-      setAuthMode("login");
-      showAuthOverlay(true);
-      return;
-    }
-    showToast(res.error, true);
+    if (!res.auth_required) showToast(res.error, true);
     return;
   }
 
   updateBalanceDisplays(res.balance);
+  applyCratesConfig(res.crates, res.crate_chances);
   cachedDeliveries = res.deliveries || [];
   updateDeliveryBadge(cachedDeliveries.length);
   renderDeliveryModalList();
@@ -1811,22 +1913,22 @@ async function loadMarket() {
           <div class="market-card-top">
             ${renderItemIconHtml(lot.item_id, lot.damage, lot.nbt_json)}
             <div>
-              <div class="market-card-title">${lot.item_name} <span class="hint">×${lot.count}</span></div>
-              <div class="market-card-seller">${lot.seller}</div>
+              <div class="market-card-title">${escapeHtml(lot.item_name)} <span class="hint">×${lot.count}</span></div>
+              <div class="market-card-seller">${escapeHtml(lot.seller)}</div>
             </div>
           </div>
-          ${lot.nbt_summary ? `<div class="market-card-ench">${lot.nbt_summary}</div>` : ""}
+          ${lot.nbt_summary ? `<div class="market-card-ench">${escapeHtml(lot.nbt_summary)}</div>` : ""}
           <div class="market-card-bottom">
             <div class="price-tag">${renderCoinIconHtml(true)}<span>${lot.price}</span></div>
             <button class="btn primary" type="button">Купить</button>
           </div>
         `;
         card.querySelector("button").onclick = async () => {
-          const buyRes = await window.pywebview.api.market_buy_listing(lot.id);
+          const buyRes = await callApi("market_buy_listing", lot.id);
           if (buyRes.ok) {
             showToast(buyRes.message);
             loadMarket();
-          } else {
+          } else if (!buyRes.auth_required) {
             showToast(buyRes.error, true);
           }
         };
@@ -1877,13 +1979,13 @@ function revealCrateDrops(crateType, drops) {
   list.innerHTML = "";
   drops.forEach((d, idx) => {
     const card = document.createElement("div");
-    card.className = `drop-item rarity-${d.rarity}`;
+    card.className = `drop-item rarity-${escapeHtml(d.rarity)}`;
     card.style.animationDelay = `${idx * 70}ms`;
     card.innerHTML = `
       ${renderItemIconHtml(d.item_id, d.damage || 0, d.nbt_json)}
       <div class="drop-info">
-        <div class="drop-rarity">${RARITY_LABELS[d.rarity] || d.rarity}</div>
-        <div><strong>${d.name}</strong> <span class="hint">×${d.count}</span></div>
+        <div class="drop-rarity">${escapeHtml(RARITY_LABELS[d.rarity] || d.rarity)}</div>
+        <div><strong>${escapeHtml(d.name)}</strong> <span class="hint">×${d.count}</span></div>
       </div>
     `;
     list.appendChild(card);
@@ -1936,9 +2038,9 @@ function closeCrateModal() {
 async function handleOpenCrate(crateType, btnEl) {
   if (btnEl) btnEl.disabled = true;
   try {
-    const res = await window.pywebview.api.market_open_crate(crateType);
+    const res = await callApi("market_open_crate", crateType);
     if (!res.ok) {
-      showToast(res.error, true);
+      if (!res.auth_required) showToast(res.error, true);
       return;
     }
     updateBalanceDisplays(res.balance);
@@ -1960,7 +2062,7 @@ async function handleClaimAllDeliveries() {
       showToast("Сначала зайди в мир Skyblock один раз, чтобы создался профиль", true);
       return;
     }
-    const res = await window.pywebview.api.market_claim_all_deliveries(activeWorldFolder, activePlayerUid);
+    const res = await callApi("market_claim_all_deliveries", activeWorldFolder, activePlayerUid);
     if (res.ok) {
       showToast(res.message);
       setDeliveryBusy(false);
@@ -1969,7 +2071,7 @@ async function handleClaimAllDeliveries() {
       await loadMarket();
       await syncSkyblockInventory();
       loadQuests();
-    } else {
+    } else if (!res.auth_required) {
       showToast(res.error, true);
       await loadMarket();
       await syncSkyblockInventory();
@@ -2003,7 +2105,7 @@ async function handleConfirmResetIsland() {
   const btn = $("resetConfirmBtn");
   btn.disabled = true;
   try {
-    const res = await window.pywebview.api.reset_skyblock_world();
+    const res = await callApi("reset_skyblock_world");
     if (res.ok) {
       closeResetModal();
       showToast("Остров пересоздан из чистого шаблона");
@@ -2159,10 +2261,10 @@ function bindEvents() {
   });
 
   $("copyRadminNameBtn")?.addEventListener("click", () =>
-    copyText(radminNetworkInfo.name || "skyblock_legacy", "Имя сети")
+    copyText(radminNetworkInfo.name || "", "Имя сети")
   );
   $("copyRadminPassBtn")?.addEventListener("click", () =>
-    copyText(radminNetworkInfo.password || "sky12345678", "Пароль сети")
+    copyText(radminNetworkInfo.password || "", "Пароль сети")
   );
 
   // Профиль игрока
@@ -2375,16 +2477,16 @@ if (window.pywebview?.api) {
 // --- Статистика, достижения и автосинхронизация ---
 function initStatIcons() {
   const map = {
-    statIconDays: `${TEX_BASE}items/clock_00.png`,
-    statIconXp: `${TEX_BASE}items/experience_bottle.png`,
-    statIconBlocks: `${TEX_BASE}blocks/cobblestone.png`,
-    statIconAchievements: `${TEX_BASE}items/nether_star.png`,
-    statIconTotal: SUNFLOWER_URL,
+    statIconDays: "items/clock_00.png",
+    statIconXp: "items/experience_bottle.png",
+    statIconBlocks: "blocks/cobblestone.png",
+    statIconAchievements: "items/nether_star.png",
+    statIconTotal: SUNFLOWER_REL,
   };
-  Object.entries(map).forEach(([id, url]) => {
+  Object.entries(map).forEach(([id, rel]) => {
     const host = $(id);
     if (!host) return;
-    host.innerHTML = `<img src="${url}" alt="" onerror="this.onerror=null;this.src='${SUNFLOWER_FALLBACK}';" />`;
+    host.innerHTML = `<img src="${TEX_BASE}${rel}" alt="" onerror="handleTexError(this, '${rel}', '${SUNFLOWER_FALLBACK}')" />`;
   });
 }
 
@@ -2414,7 +2516,7 @@ function renderStats(stats) {
 }
 
 async function loadStats() {
-  const res = await window.pywebview.api.get_stats();
+  const res = await callApi("get_stats");
   if (res && res.ok) {
     renderStats(res.stats);
   }
@@ -2428,11 +2530,7 @@ async function autoSyncWorldProgress(force = false) {
 
   isAutoSyncBusy = true;
   try {
-    const res = await window.pywebview.api.poll_world_sync(
-      activeWorldFolder,
-      activePlayerUid,
-      force
-    );
+    const res = await callApi("poll_world_sync", activeWorldFolder, activePlayerUid, force);
     if (res && res.ok && res.changed) {
       if (res.balance !== undefined && res.balance !== null) {
         updateBalanceDisplays(res.balance);
@@ -2465,7 +2563,7 @@ async function handleSyncStats() {
     if (typeof window.pywebview?.api?.poll_world_sync === "function") {
       res = await autoSyncWorldProgress(true);
     } else {
-      res = await window.pywebview.api.sync_stats(activeWorldFolder, activePlayerUid);
+      res = await callApi("sync_stats", activeWorldFolder, activePlayerUid);
       if (res && res.ok) {
         updateBalanceDisplays(res.balance);
         renderStats(res.stats);
@@ -2473,7 +2571,7 @@ async function handleSyncStats() {
     }
     if (res && res.ok && res.message) {
       showToast(res.message);
-    } else if (res?.error) {
+    } else if (res?.error && !res.auth_required) {
       showToast(res.error, true);
     }
   } finally {
@@ -2501,8 +2599,10 @@ function renderQuestsModal() {
   }
 
   cachedQuests.forEach((q) => {
+    const diff = escapeHtml(q.difficulty);
+    const diffLabel = escapeHtml(QUEST_DIFF_LABELS[q.difficulty] || q.difficulty);
     const card = document.createElement("div");
-    card.className = `quest-card diff-${q.difficulty}${q.can_complete ? " ready" : ""}`;
+    card.className = `quest-card diff-${diff}${q.can_complete ? " ready" : ""}`;
 
     const rewardHtml =
       q.reward_type === "common_crate"
@@ -2516,10 +2616,10 @@ function renderQuestsModal() {
         ${renderItemIconHtml(q.item_id, q.damage || 0)}
         <div class="quest-info">
           <div class="quest-head-row">
-            <span class="quest-diff diff-${q.difficulty}">${QUEST_DIFF_LABELS[q.difficulty] || q.difficulty}</span>
-            <strong>${q.title}</strong>
+            <span class="quest-diff diff-${diff}">${diffLabel}</span>
+            <strong>${escapeHtml(q.title)}</strong>
           </div>
-          <div class="hint">${q.item_name} ×${q.count}</div>
+          <div class="hint">${escapeHtml(q.item_name)} ×${q.count}</div>
           <div class="quest-progress${q.can_complete ? " ok" : ""}">
             В инвентаре: ${q.have_count} / ${q.count}
           </div>
@@ -2545,12 +2645,12 @@ async function loadQuests(showError = false) {
   if (!activePlayerUid && currentConfig.game_dir) {
     await syncSkyblockInventory();
   }
-  const res = await window.pywebview.api.get_quests(activeWorldFolder, activePlayerUid);
+  const res = await callApi("get_quests", activeWorldFolder, activePlayerUid);
   if (res && res.ok) {
     cachedQuests = res.quests || [];
     updateQuestsBadge(cachedQuests);
     renderQuestsModal();
-  } else if (showError && res?.error) {
+  } else if (showError && res?.error && !res.auth_required) {
     showToast(res.error, true);
   }
 }
@@ -2584,7 +2684,8 @@ async function handleCompleteQuest(quest, btnEl) {
     if (!activePlayerUid) {
       await syncSkyblockInventory();
     }
-    const res = await window.pywebview.api.complete_quest(
+    const res = await callApi(
+      "complete_quest",
       quest.slot,
       quest.id,
       activeWorldFolder,
@@ -2592,7 +2693,7 @@ async function handleCompleteQuest(quest, btnEl) {
     );
 
     if (!res || !res.ok) {
-      showToast(res?.error || "Не удалось сдать квест", true);
+      if (!res?.auth_required) showToast(res?.error || "Не удалось сдать квест", true);
       await loadQuests();
       return;
     }
@@ -2642,12 +2743,12 @@ function renderAchievementsModal() {
     row.className = `achievement-row${a.claimed ? " claimed" : ""}`;
     row.innerHTML = `
       <div class="achievement-info">
-        <div class="achievement-title">${a.title}</div>
+        <div class="achievement-title">${escapeHtml(a.title)}</div>
         <div class="achievement-status">${a.claimed ? "Получено" : "Не выполнено"}</div>
       </div>
       <div class="achievement-reward">
         ${renderCoinIconHtml(true)}
-        <span>+${a.reward}</span>
+        <span>+${escapeHtml(a.reward)}</span>
       </div>
     `;
     row.addEventListener("mouseenter", (e) => showAchievementTooltip(e, a));

@@ -26,7 +26,7 @@
         <button class="btn primary update-btn hidden" id="updateAppBtn" type="button">
           Обновить
         </button>
-        <div class="app-version" id="appVersionText">v1.0.0</div>
+        <div class="app-version" id="appVersionText">v—</div>
 
         <div class="status-pill" id="statusPill">Папка игры не выбрана</div>
         <div class="status-pill" id="radminPill" title="Нажми, чтобы запустить RadminVPN">RadminVPN: проверка...</div>
@@ -108,11 +108,11 @@
             <div class="radmin-net-banner" id="radminNetBanner">
               <div class="radmin-net-info">
                 <span class="radmin-net-label">Сеть RadminVPN:</span>
-                <code id="radminNetName">skyblock_legacy</code>
+                <code id="radminNetName">—</code>
                 <button class="btn-link" id="copyRadminNameBtn" type="button">копировать</button>
                 <span class="radmin-net-sep">·</span>
                 <span class="radmin-net-label">Пароль:</span>
-                <code id="radminNetPass">sky12345678</code>
+                <code id="radminNetPass">—</code>
                 <button class="btn-link" id="copyRadminPassBtn" type="button">копировать</button>
               </div>
             </div>
@@ -195,7 +195,7 @@
           </div>
         </div>
 
-        <!-- Свёрнутые настройки и опасная зона -->
+        <!-- Рейтинг и лента событий -->
         <div class="social-grid">
           <div class="card">
             <div class="card-head">
@@ -219,6 +219,7 @@
           </div>
         </div>
 
+        <!-- Свёрнутые настройки и опасная зона -->
         <details class="card advanced-box">
           <summary>Настройки игры и сброс острова</summary>
           <div class="advanced-body">
@@ -265,16 +266,16 @@
             <div class="crate-top">
               <div class="crate-badge">
                 <img class="coin-icon sm" data-coin-icon="1" alt="" />
-                <span>100</span>
+                <span id="commonCratePrice">—</span>
               </div>
               <div class="crate-preview" id="commonCratePreview"></div>
             </div>
             <h2>Обычный сундук</h2>
             <p class="crate-subtitle">Выпадает один из трёх вариантов:</p>
             <ul class="crate-desc">
-              <li><span class="chance-tag c-rare">64%</span> 1–3 обычных (10–48 шт.) + 1–2 редких (5–20 шт.)</li>
-              <li><span class="chance-tag c-epic">35%</span> только 1 эпический предмет</li>
-              <li><span class="chance-tag c-legendary">1%</span> только 1 легендарный предмет</li>
+              <li><span class="chance-tag c-rare" id="commonChanceNormal">—</span> 1–3 обычных (10–48 шт.) + 1–2 редких (5–20 шт.)</li>
+              <li><span class="chance-tag c-epic" id="commonChanceEpic">—</span> только 1 эпический предмет</li>
+              <li><span class="chance-tag c-legendary" id="commonChanceLeg">—</span> только 1 легендарный предмет</li>
             </ul>
             <button class="btn primary" id="openCommonCrateBtn" type="button">Открыть сундук</button>
           </div>
@@ -283,15 +284,15 @@
             <div class="crate-top">
               <div class="crate-badge ender">
                 <img class="coin-icon sm" data-coin-icon="1" alt="" />
-                <span>500</span>
+                <span id="enderCratePrice">—</span>
               </div>
               <div class="crate-preview" id="enderCratePreview"></div>
             </div>
             <h2>Эндер-сундук</h2>
             <p class="crate-subtitle">Выпадает один из двух вариантов:</p>
             <ul class="crate-desc">
-              <li><span class="chance-tag c-epic">65%</span> 3–5 обычных + 2–4 редких + 1 эпический (1–3 шт.)</li>
-              <li><span class="chance-tag c-legendary">35%</span> только 1 легендарный предмет</li>
+              <li><span class="chance-tag c-epic" id="enderChanceNormal">—</span> 3–5 обычных + 2–4 редких + 1 эпический (1–3 шт.)</li>
+              <li><span class="chance-tag c-legendary" id="enderChanceLeg">—</span> только 1 легендарный предмет</li>
             </ul>
             <button class="btn primary" id="openEnderCrateBtn" type="button">Открыть Эндер-сундук</button>
           </div>
@@ -341,7 +342,7 @@
         <h2>Игроки в сети</h2>
         <button class="modal-close" id="networkPlayersModalClose" type="button" aria-label="Закрыть">×</button>
       </div>
-      <p class="muted">Выбери игрока из сети <strong>skyblock_legacy</strong> — имя берётся из аккаунта лаунчера, IP подтягивается автоматически.</p>
+      <p class="muted">Выбери игрока из сети <strong id="networkPlayersNetName">—</strong> — имя берётся из аккаунта лаунчера, IP подтягивается автоматически.</p>
       <div class="modal-field" style="margin-top:10px;">
         <input type="text" id="networkPlayersSearch" placeholder="Поиск по нику..." autocomplete="off" />
       </div>
@@ -422,8 +423,8 @@
           <div class="field-label">Подарить сундук</div>
           <div class="profile-gift-row">
             <select id="giftCrateTypeSelect">
-              <option value="common">Обычный сундук (100 монет)</option>
-              <option value="ender">Эндер-сундук (500 монет)</option>
+              <option value="common" id="giftOptCommon">Обычный сундук</option>
+              <option value="ender" id="giftOptEnder">Эндер-сундук</option>
             </select>
             <input type="text" id="giftMessageInput" maxlength="120" placeholder="Подпись (необязательно)" />
             <button class="btn secondary" id="sendCrateGiftBtn" type="button">Подарить</button>

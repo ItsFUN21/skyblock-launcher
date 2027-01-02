@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import threading
 import time
+import uuid
 from pathlib import Path
 
 import requests
@@ -22,6 +23,8 @@ BASE_DIR = Path(__file__).resolve().parent
 UI_DIR = BASE_DIR / "ui"
 DATA_DIR = updater.get_data_dir()
 CONFIG_PATH = DATA_DIR / "launcher_config.json"
+GRANTED_LEDGER_PATH = DATA_DIR / "launcher_granted_items.json"
+PENDING_OPS_PATH = DATA_DIR / "pending_ops.json"
 SKINS_DIR = DATA_DIR / "skins"
 BACKUPS_DIR = DATA_DIR / "backups"
 TEMPLATE_DIR = BASE_DIR / "template"
@@ -79,10 +82,12 @@ def load_config() -> dict:
 
 def persist_config(cfg: dict) -> None:
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    CONFIG_PATH.write_text(
+    tmp = CONFIG_PATH.with_suffix(".json.tmp")
+    tmp.write_text(
         json.dumps(cfg, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
+    os.replace(tmp, CONFIG_PATH)
 
 
 def _create_http_session() -> requests.Session:
@@ -90,16 +95,15 @@ def _create_http_session() -> requests.Session:
     retry = Retry(
         total=3,
         connect=3,
-        read=0,  # не повторяем POST после отправки, чтобы не было двойных списаний
+        read=0,
         status=2,
         status_forcelist=(502, 503, 504),
         backoff_factor=0.5,
-        allowed_methods=frozenset(["GET", "POST"]),
+        allowed_methods=frozenset(["GET"]),  # POST никогда не повторяем вслепую
     )
-    adapter = HTTPAdapter(max_retries=retry)
+    adapter = HTTPAdapter(max_retries=retry, pool_connections=4, pool_maxsize=8)
     session.mount("https://", adapter)
     session.mount("http://", adapter)
-    session.headers.update({"Connection": "close"})
     return session
 
 
@@ -113,7 +117,9 @@ class LauncherAPI:
                 persist_config(self.config)
         self._window = None
         self._delivery_lock = threading.Lock()
-        self._http = _create_http_session()
+        self._sync_lock = threading.Lock()
+        self._ledger_lock = threading.Lock()
+        self._http_local = threading.local()
         self._last_synced_save_sig: dict[tuple[str, str], tuple[int, int]] = {}
         self._game_session_mode: str | None = None
         self._game_proc = None  # "host" | "join" | None
@@ -121,6 +127,17 @@ class LauncherAPI:
         self._heartbeat_stop = threading.Event()
         self._hb_thread = threading.Thread(target=self._heartbeat_loop, daemon=True)
         self._hb_thread.start()
+
+    @staticmethod
+    def _auth_err() -> dict:
+        return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+
+    def _get_http(self) -> requests.Session:
+        sess = getattr(self._http_local, "session", None)
+        if sess is None:
+            sess = _create_http_session()
+            self._http_local.session = sess
+        return sess
 
     def _http_get(
         self,
@@ -131,11 +148,11 @@ class LauncherAPI:
         timeout=HTTP_TIMEOUT,
         attempts: int = 3,
     ) -> requests.Response:
-        """Безопасный GET с повторами при случайном разрыве соединения (например, WinError 10054)."""
+        """Безопасный GET с повторами при случайном разрыве соединения."""
         last_exc: Exception | None = None
         for attempt in range(attempts):
             try:
-                return self._http.get(url, params=params, headers=headers, timeout=timeout)
+                return self._get_http().get(url, params=params, headers=headers, timeout=timeout)
             except requests.exceptions.RequestException as exc:
                 last_exc = exc
                 if attempt < attempts - 1:
@@ -151,8 +168,100 @@ class LauncherAPI:
         headers: dict | None = None,
         timeout=HTTP_TIMEOUT,
     ) -> requests.Response:
-        """POST через сессию с повторами только на этапе подключения (connect=3, read=0)."""
-        return self._http.post(url, json=json_body, headers=headers, timeout=timeout)
+        """POST через keep-alive сессию текущего потока (повторы только на connect)."""
+        return self._get_http().post(url, json=json_body, headers=headers, timeout=timeout)
+
+    def _post_idempotent(
+        self,
+        url: str,
+        json_body: dict,
+        request_id: str,
+    ) -> tuple[str, dict | None, str]:
+        """
+        Возвращает (state, data, err_msg):
+          - "ok"      : сервер подтвердил успех
+          - "reject"  : запрос точно не выполнен (ConnectTimeout или HTTP 4xx) — откат безопасен
+          - "unknown" : статус неизвестен (ReadTimeout/5xx/обрыв) — НЕ откатывать предмет
+        """
+        headers = self._market_headers(request_id=request_id)
+        for attempt in range(2):
+            try:
+                r = self._http_post(url, json_body=json_body, headers=headers)
+            except requests.exceptions.ConnectTimeout as exc:
+                return "reject", None, f"Таймаут подключения: {exc}"
+            except (requests.exceptions.ReadTimeout, requests.exceptions.RequestException) as exc:
+                if attempt == 0:
+                    time.sleep(1.0)
+                    continue
+                return "unknown", None, f"Связь прервалась после отправки запроса: {exc}"
+
+            if r.status_code == 401:
+                return "reject", {"auth_required": True}, "Войди в аккаунт"
+            if 400 <= r.status_code < 500:
+                try:
+                    d = r.json()
+                    return "reject", d, d.get("error", f"Ошибка сервера ({r.status_code})")
+                except Exception:
+                    return "reject", None, f"Запрос отклонён ({r.status_code})"
+            if r.status_code >= 500:
+                if attempt == 0:
+                    time.sleep(1.0)
+                    continue
+                return "unknown", None, f"Ошибка сервера ({r.status_code})"
+
+            try:
+                data = r.json()
+            except Exception as exc:
+                return "unknown", None, f"Не удалось прочитать ответ сервера: {exc}"
+
+            if data.get("ok"):
+                return "ok", data, ""
+            return "reject", data, data.get("error", "Операция отклонена")
+        return "unknown", None, "Неизвестный статус операции"
+
+    # --- Реестр выданных лаунчером предметов и очередь проверки ---
+    def _load_granted_items(self) -> dict[int, int]:
+        with self._ledger_lock:
+            if not GRANTED_LEDGER_PATH.exists():
+                return {}
+            try:
+                raw = json.loads(GRANTED_LEDGER_PATH.read_text(encoding="utf-8"))
+                return {int(k): int(v) for k, v in raw.items()} if isinstance(raw, dict) else {}
+            except Exception:
+                return {}
+
+    def _record_granted_item(self, item_id: int, count: int) -> None:
+        with self._ledger_lock:
+            cur: dict[str, int] = {}
+            if GRANTED_LEDGER_PATH.exists():
+                try:
+                    loaded = json.loads(GRANTED_LEDGER_PATH.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        cur = {str(k): int(v) for k, v in loaded.items()}
+                except Exception:
+                    cur = {}
+            key = str(int(item_id))
+            cur[key] = cur.get(key, 0) + max(0, int(count))
+            GRANTED_LEDGER_PATH.parent.mkdir(parents=True, exist_ok=True)
+            tmp = GRANTED_LEDGER_PATH.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, GRANTED_LEDGER_PATH)
+
+    def _save_pending_op(self, op: dict) -> None:
+        with self._ledger_lock:
+            items = []
+            if PENDING_OPS_PATH.exists():
+                try:
+                    loaded = json.loads(PENDING_OPS_PATH.read_text(encoding="utf-8"))
+                    if isinstance(loaded, list):
+                        items = loaded
+                except Exception:
+                    items = []
+            items.append({**op, "ts": int(time.time())})
+            PENDING_OPS_PATH.parent.mkdir(parents=True, exist_ok=True)
+            tmp = PENDING_OPS_PATH.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, PENDING_OPS_PATH)
 
     def _has_inventory_space(self, game_dir: Path, world_folder: str, player_uid: str) -> tuple[bool, str]:
         """Проверяет, что мир доступен и в основном инвентаре (слоты 0..35) есть хотя бы 1 свободный слот."""
@@ -171,63 +280,73 @@ class LauncherAPI:
         player_uid: str | None = None,
         force: bool = False,
     ) -> dict:
-        token = (self.config.get("auth_token") or "").strip()
-        if not token:
-            return {"ok": False, "changed": False}
-        game_dir_str = (self.config.get("game_dir") or "").strip()
-        if not game_dir_str:
-            return {"ok": False, "changed": False}
-
-        game_dir = Path(game_dir_str)
-        target_world = (world_folder or SKYBLOCK_WORLD_FOLDER).strip() or SKYBLOCK_WORLD_FOLDER
-        save_path = game_dir / "Windows64" / "GameHDD" / target_world / "saveData.ms"
-        if not save_path.exists():
-            if force:
-                return {"ok": False, "changed": False, "error": "Сначала зайди в мир Skyblock один раз"}
+        if not self._sync_lock.acquire(blocking=False):
             return {"ok": True, "changed": False}
-
         try:
-            st = save_path.stat()
-        except OSError:
-            return {"ok": True, "changed": False}
+            token = (self.config.get("auth_token") or "").strip()
+            if not token:
+                return {"ok": False, "changed": False}
+            game_dir_str = (self.config.get("game_dir") or "").strip()
+            if not game_dir_str:
+                return {"ok": False, "changed": False}
 
-        # Ждём 1.5 сек после сохранения, чтобы игра точно дописала saveData.ms
-        if not force and (time.time() - st.st_mtime) < 1.5:
-            return {"ok": True, "changed": False}
+            game_dir = Path(game_dir_str)
+            target_world = (world_folder or SKYBLOCK_WORLD_FOLDER).strip() or SKYBLOCK_WORLD_FOLDER
+            save_path = game_dir / "Windows64" / "GameHDD" / target_world / "saveData.ms"
+            if not save_path.exists():
+                if force:
+                    return {"ok": False, "changed": False, "error": "Сначала зайди в мир Skyblock один раз"}
+                return {"ok": True, "changed": False}
 
-        cache_key = (token, target_world)
-        sig = (st.st_mtime_ns, st.st_size)
-        if not force and self._last_synced_save_sig.get(cache_key) == sig:
-            return {"ok": True, "changed": False}
-
-        uid = player_uid
-        if not uid:
             try:
-                worlds = world_editor.list_worlds(game_dir)
-                sb = next((w for w in worlds if w["folder"] == target_world), None)
-                if sb:
-                    uid = sb.get("default_player") or (sb["players"][0] if sb.get("players") else None)
-            except Exception:
-                pass
+                st = save_path.stat()
+            except OSError:
+                return {"ok": True, "changed": False}
 
-        res = self.sync_stats(target_world, uid)
-        if res.get("ok"):
-            self._last_synced_save_sig[cache_key] = sig
-            res["changed"] = True
-            return res
-        return {"ok": False, "changed": False, "error": res.get("error", "")}
+            # Ждём 1.5 сек после сохранения, чтобы игра точно дописала saveData.ms
+            if not force and (time.time() - st.st_mtime) < 1.5:
+                return {"ok": True, "changed": False}
+
+            cache_key = (token, target_world)
+            sig = (st.st_mtime_ns, st.st_size)
+            if not force and self._last_synced_save_sig.get(cache_key) == sig:
+                return {"ok": True, "changed": False}
+
+            uid = player_uid
+            if not uid:
+                try:
+                    worlds = world_editor.list_worlds(game_dir)
+                    sb = next((w for w in worlds if w["folder"] == target_world), None)
+                    if sb:
+                        uid = sb.get("default_player") or (sb["players"][0] if sb.get("players") else None)
+                except Exception:
+                    pass
+
+            res = self.sync_stats(target_world, uid)
+            if res.get("ok"):
+                self._last_synced_save_sig[cache_key] = sig
+                res["changed"] = True
+                return res
+            return {
+                "ok": False,
+                "changed": False,
+                "auth_required": bool(res.get("auth_required")),
+                "error": res.get("error", ""),
+            }
+        finally:
+            self._sync_lock.release()
 
     # --- Статистика и награды монетами ---
     def get_stats(self) -> dict:
         if not (self.config.get("auth_token") or "").strip():
-            return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+            return self._auth_err()
         try:
             r = self._http_get(
                 f"{self._market_base()}/stats/me",
                 headers=self._market_headers(),
             )
             if r.status_code == 401:
-                return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+                return self._auth_err()
             data = r.json()
             if not data.get("ok"):
                 return {"ok": False, "error": data.get("error", "Не удалось загрузить статистику")}
@@ -237,7 +356,7 @@ class LauncherAPI:
 
     def sync_stats(self, world_folder: str, player_uid: str | None = None) -> dict:
         if not (self.config.get("auth_token") or "").strip():
-            return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+            return self._auth_err()
         game_dir_str = (self.config.get("game_dir") or "").strip()
         if not game_dir_str:
             return {"ok": False, "error": "Сначала выбери папку с игрой"}
@@ -246,7 +365,10 @@ class LauncherAPI:
 
         try:
             raw_stats = world_editor.read_world_stats(
-                Path(game_dir_str), target_world, player_uid
+                Path(game_dir_str),
+                target_world,
+                player_uid,
+                granted_counts=self._load_granted_items(),
             )
         except Exception as exc:
             return {"ok": False, "error": f"Не удалось прочитать мир: {exc}"}
@@ -257,6 +379,8 @@ class LauncherAPI:
                 json_body=raw_stats,
                 headers=self._market_headers(),
             )
+            if r.status_code == 401:
+                return self._auth_err()
             data = r.json()
             if not data.get("ok"):
                 return {"ok": False, "error": data.get("error", "Ошибка синхронизации")}
@@ -328,14 +452,14 @@ class LauncherAPI:
         player_uid: str | None = None,
     ) -> dict:
         if not (self.config.get("auth_token") or "").strip():
-            return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+            return self._auth_err()
         try:
             r = self._http_get(
                 f"{self._market_base()}/quests",
                 headers=self._market_headers(),
             )
             if r.status_code == 401:
-                return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+                return self._auth_err()
             data = r.json()
             if not data.get("ok"):
                 return {"ok": False, "error": data.get("error", "Не удалось загрузить квесты")}
@@ -355,7 +479,7 @@ class LauncherAPI:
             return {"ok": False, "error": "Подожди завершения предыдущей операции с миром"}
         try:
             if not (self.config.get("auth_token") or "").strip():
-                return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+                return self._auth_err()
             if self._is_game_running():
                 return {
                     "ok": False,
@@ -378,7 +502,7 @@ class LauncherAPI:
                 headers=self._market_headers(),
             )
             if q_resp.status_code == 401:
-                return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+                return self._auth_err()
             q_data = q_resp.json()
             if not q_data.get("ok"):
                 return {"ok": False, "error": q_data.get("error", "Не удалось проверить квест")}
@@ -412,16 +536,14 @@ class LauncherAPI:
             except Exception as exc:
                 return {"ok": False, "error": str(exc)}
 
-            try:
-                r = self._http_post(
-                    f"{self._market_base()}/quests/complete",
-                    json_body={"slot": int(slot), "quest_id": str(quest_id)},
-                    headers=self._market_headers(),
-                )
-                data = r.json()
-                if not data.get("ok"):
-                    raise RuntimeError(data.get("error", "Ошибка выполнения квеста"))
-            except Exception as exc:
+            request_id = str(uuid.uuid4())
+            state, data, err = self._post_idempotent(
+                f"{self._market_base()}/quests/complete",
+                {"slot": int(slot), "quest_id": str(quest_id)},
+                request_id,
+            )
+
+            if state == "reject":
                 try:
                     world_editor.add_item(
                         game_dir,
@@ -435,7 +557,29 @@ class LauncherAPI:
                     )
                 except Exception:
                     pass
-                return {"ok": False, "error": f"Не удалось сдать квест: {exc}"}
+                if data and data.get("auth_required"):
+                    return self._auth_err()
+                return {"ok": False, "error": f"Не удалось сдать квест: {err}"}
+
+            if state == "unknown":
+                self._save_pending_op(
+                    {
+                        "type": "quest_complete",
+                        "request_id": request_id,
+                        "slot": int(slot),
+                        "quest_id": str(quest_id),
+                        "item_id": item_id,
+                        "damage": damage,
+                        "count": count,
+                    }
+                )
+                return {
+                    "ok": False,
+                    "error": (
+                        "Связь прервалась после отправки квеста. Предмет не возвращён "
+                        "во избежание дюпа — нажми «Обновить», чтобы проверить награду."
+                    ),
+                }
 
             quests = self._enrich_quests(data.get("quests") or [], target_world, player_uid)
             reward_type = data.get("reward_type", "coins")
@@ -783,6 +927,7 @@ class LauncherAPI:
             out = subprocess.check_output(
                 ["tasklist", "/FI", "IMAGENAME eq Minecraft.Client.exe", "/NH"],
                 creationflags=subprocess.CREATE_NO_WINDOW,
+                timeout=3,
             )
             return b"minecraft.client.exe" in out.lower()
         except Exception:
@@ -791,15 +936,25 @@ class LauncherAPI:
     def _is_host_port_listening(self, port: int = 25565) -> bool:
         try:
             out = subprocess.check_output(
-                ["netstat", "-ano"],
+                ["netstat", "-ano", "-p", "TCP"],
                 text=True,
+                encoding="oem",
                 errors="ignore",
                 creationflags=subprocess.CREATE_NO_WINDOW,
+                timeout=3,
             )
-            pattern = re.compile(rf"(?:TCP|UDP)\s+\S+:{int(port)}\b", re.IGNORECASE)
-            return bool(pattern.search(out))
         except Exception:
             return False
+
+        port_str = str(int(port))
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) < 4 or parts[0].upper() != "TCP":
+                continue
+            local_addr, state = parts[1], parts[3].upper()
+            if local_addr.rsplit(":", 1)[-1] == port_str and state in ("LISTENING", "ПРОСЛУШИВАНИЕ"):
+                return True
+        return False
 
     def _detect_presence_status(self) -> str:
         if not self._is_game_running():
@@ -836,14 +991,16 @@ class LauncherAPI:
         url = (self.config.get("market_url") or DEFAULT_CONFIG["market_url"]).strip()
         return url.rstrip("/")
 
-    def _market_headers(self) -> dict:
-        headers = {"Content-Type": "application/json", "Connection": "close"}
+    def _market_headers(self, request_id: str | None = None) -> dict:
+        headers = {"Content-Type": "application/json"}
         api_key = (self.config.get("market_api_key") or "").strip()
         if api_key:
             headers["X-API-Key"] = api_key
         token = (self.config.get("auth_token") or "").strip()
         if token:
             headers["Authorization"] = f"Bearer {token}"
+        if request_id:
+            headers["X-Request-Id"] = request_id
         return headers
 
     # --- Конфиг и выбор папки ---
@@ -967,6 +1124,12 @@ class LauncherAPI:
             shutil.copy2(target_save, BACKUPS_DIR / "SkyblockIsland_before_reset.ms")
             target_save.unlink()
 
+        if GRANTED_LEDGER_PATH.exists():
+            try:
+                GRANTED_LEDGER_PATH.unlink()
+            except OSError:
+                pass
+
         return self.ensure_skyblock_world()
 
     def _ensure_bridge_dll(self, exe_path: Path) -> bool:
@@ -1046,7 +1209,7 @@ class LauncherAPI:
 
     def launch_game(self, online_mode: bool | None = None) -> dict:
         if not (self.config.get("auth_token") or "").strip():
-            return {"ok": False, "error": "Сначала войди в аккаунт"}
+            return self._auth_err()
         game_dir_str = (self.config.get("game_dir") or "").strip()
         exe_path = self._find_game_exe(game_dir_str)
         if not exe_path:
@@ -1086,7 +1249,7 @@ class LauncherAPI:
 
     def join_friend(self, ip: str, name: str = "") -> dict:
         if not (self.config.get("auth_token") or "").strip():
-            return {"ok": False, "error": "Сначала войди в аккаунт"}
+            return self._auth_err()
         host, port, err = self._parse_join_target(ip)
         if err:
             return {"ok": False, "error": err}
@@ -1136,8 +1299,10 @@ class LauncherAPI:
             tasks = subprocess.check_output(
                 ["tasklist", "/NH"],
                 text=True,
+                encoding="oem",
                 errors="ignore",
                 creationflags=subprocess.CREATE_NO_WINDOW,
+                timeout=3,
             )
             running = "RvControlSvc.exe" in tasks or "RvRvpnGui.exe" in tasks
         except Exception:
@@ -1147,14 +1312,28 @@ class LauncherAPI:
             ipcfg = subprocess.check_output(
                 ["ipconfig"],
                 text=True,
+                encoding="oem",
                 errors="ignore",
                 creationflags=subprocess.CREATE_NO_WINDOW,
+                timeout=3,
             )
-            match = re.search(r"\b(26\.\d{1,3}\.\d{1,3}\.\d{1,3})\b", ipcfg)
-            if match:
-                ip = match.group(1)
-                connected = True
-                running = True
+            sections = re.split(r"(?=^[^\s].*:\s*$)", ipcfg, flags=re.MULTILINE)
+            for sec in sections:
+                lines = sec.strip().splitlines()
+                if not lines or "radmin" not in lines[0].lower():
+                    continue
+                m = re.search(
+                    r"IPv4[^:]*:\s*(26\.\d{1,3}\.\d{1,3}\.\d{1,3})\b",
+                    sec,
+                    flags=re.IGNORECASE,
+                )
+                if m:
+                    cand = m.group(1)
+                    if all(0 <= int(o) <= 255 for o in cand.split(".")):
+                        ip = cand
+                        connected = True
+                        running = True
+                        break
         except Exception:
             pass
 
@@ -1222,7 +1401,7 @@ class LauncherAPI:
 
     def get_network_players(self) -> dict:
         if not (self.config.get("auth_token") or "").strip():
-            return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+            return self._auth_err()
         radmin = self.get_radmin_status()
         try:
             r = self._http_get(
@@ -1230,7 +1409,7 @@ class LauncherAPI:
                 headers=self._market_headers(),
             )
             if r.status_code == 401:
-                return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+                return self._auth_err()
             data = r.json()
             if not data.get("ok"):
                 return {"ok": False, "error": data.get("error", "Не удалось загрузить игроков")}
@@ -1247,7 +1426,7 @@ class LauncherAPI:
 
     def add_network_friend(self, username: str) -> dict:
         if not (self.config.get("auth_token") or "").strip():
-            return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+            return self._auth_err()
         target = (username or "").strip()
         if not target:
             return {"ok": False, "error": "Укажи ник игрока"}
@@ -1258,7 +1437,7 @@ class LauncherAPI:
                 headers=self._market_headers(),
             )
             if r.status_code == 401:
-                return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+                return self._auth_err()
             data = r.json()
             if not data.get("ok"):
                 return {"ok": False, "error": data.get("error", "Не удалось добавить в друзья")}
@@ -1275,7 +1454,7 @@ class LauncherAPI:
 
     def respond_friend_request(self, sender: str, action: str) -> dict:
         if not (self.config.get("auth_token") or "").strip():
-            return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+            return self._auth_err()
         target = (sender or "").strip()
         act = (action or "").strip().lower()
         if not target or act not in ("accept", "decline"):
@@ -1287,7 +1466,7 @@ class LauncherAPI:
                 headers=self._market_headers(),
             )
             if r.status_code == 401:
-                return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+                return self._auth_err()
             data = r.json()
             if not data.get("ok"):
                 return {"ok": False, "error": data.get("error", "Ошибка обработки заявки")}
@@ -1301,7 +1480,7 @@ class LauncherAPI:
 
     def remove_network_friend(self, username: str) -> dict:
         if not (self.config.get("auth_token") or "").strip():
-            return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+            return self._auth_err()
         target = (username or "").strip()
         if not target:
             return {"ok": False, "error": "Укажи ник игрока"}
@@ -1312,7 +1491,7 @@ class LauncherAPI:
                 headers=self._market_headers(),
             )
             if r.status_code == 401:
-                return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+                return self._auth_err()
             data = r.json()
             if not data.get("ok"):
                 return {"ok": False, "error": data.get("error", "Не удалось удалить из друзей")}
@@ -1322,7 +1501,7 @@ class LauncherAPI:
 
     def get_player_profile(self, username: str = "") -> dict:
         if not (self.config.get("auth_token") or "").strip():
-            return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+            return self._auth_err()
         target = (username or "").strip()
         params = {"username": target} if target else None
         try:
@@ -1332,7 +1511,7 @@ class LauncherAPI:
                 headers=self._market_headers(),
             )
             if r.status_code == 401:
-                return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+                return self._auth_err()
             data = r.json()
             if not data.get("ok"):
                 return {"ok": False, "error": data.get("error", "Не удалось загрузить профиль")}
@@ -1342,7 +1521,7 @@ class LauncherAPI:
 
     def transfer_coins(self, recipient: str, amount: int) -> dict:
         if not (self.config.get("auth_token") or "").strip():
-            return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+            return self._auth_err()
         target = (recipient or "").strip()
         try:
             amt = int(amount)
@@ -1359,7 +1538,7 @@ class LauncherAPI:
                 headers=self._market_headers(),
             )
             if r.status_code == 401:
-                return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+                return self._auth_err()
             data = r.json()
             if not data.get("ok"):
                 return {"ok": False, "error": data.get("error", "Ошибка перевода")}
@@ -1376,7 +1555,7 @@ class LauncherAPI:
 
     def gift_crate(self, recipient: str, crate_type: str, message: str = "") -> dict:
         if not (self.config.get("auth_token") or "").strip():
-            return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+            return self._auth_err()
         target = (recipient or "").strip()
         ctype = (crate_type or "").strip()
         if not target or not ctype:
@@ -1392,7 +1571,7 @@ class LauncherAPI:
                 headers=self._market_headers(),
             )
             if r.status_code == 401:
-                return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+                return self._auth_err()
             data = r.json()
             if not data.get("ok"):
                 return {"ok": False, "error": data.get("error", "Не удалось отправить подарок")}
@@ -1410,14 +1589,14 @@ class LauncherAPI:
 
     def get_crate_gifts(self) -> dict:
         if not (self.config.get("auth_token") or "").strip():
-            return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+            return self._auth_err()
         try:
             r = self._http_get(
                 f"{self._market_base()}/crates/gifts",
                 headers=self._market_headers(),
             )
             if r.status_code == 401:
-                return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+                return self._auth_err()
             data = r.json()
             if not data.get("ok"):
                 return {"ok": False, "error": data.get("error", "Не удалось загрузить подарки")}
@@ -1427,14 +1606,14 @@ class LauncherAPI:
 
     def open_crate_gift(self, gift_id: int) -> dict:
         if not (self.config.get("auth_token") or "").strip():
-            return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+            return self._auth_err()
         try:
             r = self._http_post(
                 f"{self._market_base()}/crates/gifts/{int(gift_id)}/open",
                 headers=self._market_headers(),
             )
             if r.status_code == 401:
-                return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+                return self._auth_err()
             data = r.json()
             if not data.get("ok"):
                 return {"ok": False, "error": data.get("error", "Не удалось открыть подарок")}
@@ -1451,14 +1630,14 @@ class LauncherAPI:
 
     def get_leaderboard(self) -> dict:
         if not (self.config.get("auth_token") or "").strip():
-            return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+            return self._auth_err()
         try:
             r = self._http_get(
                 f"{self._market_base()}/leaderboard",
                 headers=self._market_headers(),
             )
             if r.status_code == 401:
-                return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+                return self._auth_err()
             data = r.json()
             if not data.get("ok"):
                 return {"ok": False, "error": data.get("error", "Не удалось загрузить рейтинг")}
@@ -1468,14 +1647,14 @@ class LauncherAPI:
 
     def get_social_events(self) -> dict:
         if not (self.config.get("auth_token") or "").strip():
-            return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+            return self._auth_err()
         try:
             r = self._http_get(
                 f"{self._market_base()}/events",
                 headers=self._market_headers(),
             )
             if r.status_code == 401:
-                return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+                return self._auth_err()
             data = r.json()
             if not data.get("ok"):
                 return {"ok": False, "error": data.get("error", "Не удалось загрузить события")}
@@ -1537,10 +1716,13 @@ class LauncherAPI:
         try:
             u_resp = self._http_get(f"{base}/users/me", headers=headers)
             if u_resp.status_code == 401:
-                return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+                return self._auth_err()
             u_res = u_resp.json()
             l_res = self._http_get(f"{base}/listings", headers=headers).json()
-            d_res = self._http_get(f"{base}/deliveries", headers=headers).json()
+            d_resp = self._http_get(f"{base}/deliveries", headers=headers)
+            if d_resp.status_code == 401:
+                return self._auth_err()
+            d_res = d_resp.json()
 
             if not u_res.get("ok"):
                 return {"ok": False, "error": u_res.get("error", "Ошибка профиля рынка")}
@@ -1549,6 +1731,8 @@ class LauncherAPI:
                 "ok": True,
                 "username": username,
                 "balance": u_res.get("balance", 0),
+                "crates": l_res.get("crates"),
+                "crate_chances": l_res.get("crate_chances"),
                 "listings": [
                     {
                         **x,
@@ -1579,47 +1763,20 @@ class LauncherAPI:
         damage: int = 0,
         nbt_json: str = "",
     ) -> dict:
-        if self._is_game_running():
-            return {"ok": False, "error": "Закрой Minecraft перед выставлением предмета на рынок"}
-
-        username = (self.config.get("username") or "Player").strip()
-        game_dir = Path(self.config["game_dir"])
-        nbt_str = nbt_json or ""
-
+        if not self._delivery_lock.acquire(blocking=False):
+            return {"ok": False, "error": "Подожди завершения предыдущей операции с миром"}
         try:
-            world_editor.remove_item(
-                game_dir,
-                BACKUPS_DIR,
-                world_folder,
-                player_uid,
-                int(item_id),
-                int(count),
-                int(damage),
-                nbt_json=nbt_str,
-            )
-        except Exception as exc:
-            return {"ok": False, "error": str(exc)}
+            if not (self.config.get("auth_token") or "").strip():
+                return self._auth_err()
+            if self._is_game_running():
+                return {"ok": False, "error": "Закрой Minecraft перед выставлением предмета на рынок"}
 
-        try:
-            r = self._http_post(
-                f"{self._market_base()}/listings/create",
-                json_body={
-                    "seller": username,
-                    "item_id": int(item_id),
-                    "damage": int(damage),
-                    "count": int(count),
-                    "price": int(price),
-                    "nbt_json": nbt_str or None,
-                },
-                headers=self._market_headers(),
-            )
-            data = r.json()
-            if not data.get("ok"):
-                raise RuntimeError(data.get("error", "Ошибка создания лота"))
-            return {"ok": True, "message": f"Лот выставлен за {price}"}
-        except Exception as exc:
+            username = (self.config.get("username") or "Player").strip()
+            game_dir = Path(self.config["game_dir"])
+            nbt_str = nbt_json or ""
+
             try:
-                world_editor.add_item(
+                world_editor.remove_item(
                     game_dir,
                     BACKUPS_DIR,
                     world_folder,
@@ -1629,11 +1786,67 @@ class LauncherAPI:
                     int(damage),
                     nbt_json=nbt_str,
                 )
-            except Exception:
-                pass
-            return {"ok": False, "error": f"Не удалось выставить лот: {exc}"}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+
+            request_id = str(uuid.uuid4())
+            state, data, err = self._post_idempotent(
+                f"{self._market_base()}/listings/create",
+                {
+                    "seller": username,
+                    "item_id": int(item_id),
+                    "damage": int(damage),
+                    "count": int(count),
+                    "price": int(price),
+                    "nbt_json": nbt_str or None,
+                },
+                request_id,
+            )
+
+            if state == "reject":
+                try:
+                    world_editor.add_item(
+                        game_dir,
+                        BACKUPS_DIR,
+                        world_folder,
+                        player_uid,
+                        int(item_id),
+                        int(count),
+                        int(damage),
+                        nbt_json=nbt_str,
+                    )
+                except Exception:
+                    pass
+                if data and data.get("auth_required"):
+                    return self._auth_err()
+                return {"ok": False, "error": f"Не удалось выставить лот: {err}"}
+
+            if state == "unknown":
+                self._save_pending_op(
+                    {
+                        "type": "listings_create",
+                        "request_id": request_id,
+                        "item_id": int(item_id),
+                        "damage": int(damage),
+                        "count": int(count),
+                        "price": int(price),
+                    }
+                )
+                return {
+                    "ok": False,
+                    "error": (
+                        "Связь прервалась после отправки лота. Предмет не возвращён "
+                        "во избежание дюпа — проверь лоты на рынке через пару секунд."
+                    ),
+                }
+
+            return {"ok": True, "message": f"Лот выставлен за {price}"}
+        finally:
+            self._delivery_lock.release()
 
     def market_buy_listing(self, listing_id: int) -> dict:
+        if not (self.config.get("auth_token") or "").strip():
+            return self._auth_err()
         username = (self.config.get("username") or "Player").strip()
         try:
             r = self._http_post(
@@ -1641,6 +1854,8 @@ class LauncherAPI:
                 json_body={"buyer": username},
                 headers=self._market_headers(),
             )
+            if r.status_code == 401:
+                return self._auth_err()
             data = r.json()
             if not data.get("ok"):
                 return {"ok": False, "error": data.get("error", "Не удалось купить лот")}
@@ -1666,7 +1881,7 @@ class LauncherAPI:
             return {"ok": False, "error": "Доставка уже выполняется, подожди пару секунд"}
         try:
             if not (self.config.get("auth_token") or "").strip():
-                return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+                return self._auth_err()
             if self._is_game_running():
                 return {
                     "ok": False,
@@ -1686,7 +1901,7 @@ class LauncherAPI:
                 headers=self._market_headers(),
             )
             if r.status_code == 401:
-                return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+                return self._auth_err()
             data = r.json()
             if not data.get("ok"):
                 return {"ok": False, "error": data.get("error", "Ошибка подтверждения доставки")}
@@ -1701,6 +1916,7 @@ class LauncherAPI:
                 int(damage),
                 nbt_json=nbt_json or "",
             )
+            self._record_granted_item(int(item_id), int(count))
             return {"ok": True, "message": "Предмет доставлен на остров"}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
@@ -1712,7 +1928,7 @@ class LauncherAPI:
             return {"ok": False, "error": "Доставка уже выполняется, подожди пару секунд"}
         try:
             if not (self.config.get("auth_token") or "").strip():
-                return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+                return self._auth_err()
             if self._is_game_running():
                 return {
                     "ok": False,
@@ -1727,7 +1943,7 @@ class LauncherAPI:
                 headers=self._market_headers(),
             )
             if d_resp.status_code == 401:
-                return {"ok": False, "auth_required": True, "error": "Войди в аккаунт"}
+                return self._auth_err()
             d_res = d_resp.json()
             deliveries = d_res.get("deliveries", [])
             if not deliveries:
@@ -1750,6 +1966,8 @@ class LauncherAPI:
                     json_body={"username": username},
                     headers=self._market_headers(),
                 )
+                if claim_resp.status_code == 401:
+                    return self._auth_err()
                 claim_data = claim_resp.json()
                 if not claim_data.get("ok"):
                     remaining = len(deliveries) - claimed
@@ -1774,6 +1992,7 @@ class LauncherAPI:
                         int(d["damage"]),
                         nbt_json=d.get("nbt_json") or "",
                     )
+                    self._record_granted_item(int(d["item_id"]), int(d["count"]))
                 except Exception as inv_err:
                     remaining = len(deliveries) - claimed
                     return {
@@ -1797,6 +2016,8 @@ class LauncherAPI:
             self._delivery_lock.release()
 
     def market_open_crate(self, crate_type: str) -> dict:
+        if not (self.config.get("auth_token") or "").strip():
+            return self._auth_err()
         username = (self.config.get("username") or "Player").strip()
         try:
             r = self._http_post(
@@ -1804,6 +2025,8 @@ class LauncherAPI:
                 json_body={"username": username, "crate_type": crate_type},
                 headers=self._market_headers(),
             )
+            if r.status_code == 401:
+                return self._auth_err()
             data = r.json()
             if not data.get("ok"):
                 return {"ok": False, "error": data.get("error", "Не удалось открыть сундук")}
