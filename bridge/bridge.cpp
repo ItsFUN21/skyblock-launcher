@@ -417,6 +417,7 @@ static bool PatchVtableSlot(uintptr_t vtableRva, size_t slot, void* newFn, void*
 
 static bool PatchSpawnCall();
 static bool PatchVoidFloor();
+static bool PatchVoidSky();
 static bool PatchVoidDamageY(double thresholdY);
 static bool PatchRespawn();
 
@@ -490,6 +491,12 @@ static DWORD WINAPI BridgeInitThread(LPVOID) {
         bool voidFloorOk = PatchVoidFloor();
         bool voidDmgOk   = PatchVoidDamageY(-16.0);
         bool respawnOk   = PatchRespawn();
+        bool voidSkyOk   = PatchVoidSky();
+        snprintf(logBuf, sizeof(logBuf),
+                 "[SkyblockBridge] SurvivalPatch=%d VoidFloor=%d VoidDmg=%d VoidSky=%d Spawn=%d Respawn=%d Hooks: Intro=%d SaveMsg=%d Main=%d LoadOrJoin=%d Load=%d",
+                 survOk, voidFloorOk, voidDmgOk, voidSkyOk, spawnOk, respawnOk, ok0, ok1, ok2, ok3, ok4);
+        WriteLog(logBuf);
+
         snprintf(logBuf, sizeof(logBuf),
                  "[SkyblockBridge] SurvivalPatch=%d VoidFloor=%d VoidDmg=%d Spawn=%d Respawn=%d Hooks: Intro=%d SaveMsg=%d Main=%d LoadOrJoin=%d Load=%d",
                  survOk, voidFloorOk, voidDmgOk, spawnOk, respawnOk, ok0, ok1, ok2, ok3, ok4);
@@ -611,6 +618,45 @@ static bool PatchVoidFloor() {
     return true;
 }
 
+static bool PatchBytes(uintptr_t rva, const uint8_t* expected, const uint8_t* patched, size_t len) {
+    uint8_t* addr = reinterpret_cast<uint8_t*>(g_base + rva);
+    if (std::memcmp(addr, patched, len) == 0) {
+        return true;
+    }
+    if (std::memcmp(addr, expected, len) != 0) {
+        return false;
+    }
+    DWORD oldProt = 0;
+    if (!VirtualProtect(addr, len, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        return false;
+    }
+    std::memcpy(addr, patched, len);
+    FlushInstructionCache(GetCurrentProcess(), addr, len);
+    VirtualProtect(addr, len, oldProt, &oldProt);
+    return true;
+}
+
+// Убирает чёрную пустоту, плоскую границу у горизонта и затемнение тумана ниже Y = 62
+static bool PatchVoidSky() {
+    // 1. LevelRenderer::renderSky + 0x11F1: пропускаем верхний тёмный купол (jbe +0x47 -> jmp +0x47)
+    const uint8_t sky1Orig[2]    = { 0x76, 0x47 };
+    const uint8_t sky1Patched[2] = { 0xEB, 0x47 };
+    bool ok1 = PatchBytes(0x00262950 + 0x11F1, sky1Orig, sky1Patched, 2);
+
+    // 2. LevelRenderer::renderSky + 0x12EC: отключаем сам draw-вызов нижней плоскости неба (nop x5)
+    const uint8_t skyDrawOrig[5]    = { 0xE8, 0x93, 0xE8, 0xD9, 0xFF };
+    const uint8_t skyDrawPatched[5] = { 0x90, 0x90, 0x90, 0x90, 0x90 };
+    bool ok2 = PatchBytes(0x00262950 + 0x12EC, skyDrawOrig, skyDrawPatched, 5);
+
+    // 3. GameRenderer::setupClearColor + 0x071E: убираем затемнение тумана/фона ниже Y = 62 (jne -> nop; nop)
+    const uint8_t fogOrig[2]     = { 0x75, 0x06 };
+    const uint8_t fogPatched[2]  = { 0x90, 0x90 };
+    bool ok3 = PatchBytes(0x00244100 + 0x071E, fogOrig, fogPatched, 2);
+
+    return ok1 && ok2 && ok3;
+}
+
+
 // Перенаправляет порог урона воида в Entity::baseTick (0x3C73B0 + 0x4B8) с -64.0 на thresholdY
 static bool PatchVoidDamageY(double thresholdY) {
     uint8_t* instr = reinterpret_cast<uint8_t*>(g_base + 0x3C73B0 + 0x4B8);
@@ -648,7 +694,7 @@ static void __fastcall Hook_ValidatePlayerSpawnPosition(void* playerList, void* 
     }
     if (!playerSharedPtr) return;
     uint8_t* player = *reinterpret_cast<uint8_t**>(playerSharedPtr);
-    ForceIslandSpawnIfNeeded(player, "Spawn", false);
+    ForceIslandSpawnIfNeeded(player, "Spawn", true);
 }
 
 static bool PatchSpawnCall() {
@@ -686,8 +732,89 @@ static bool PatchSpawnCall() {
     return true;
 }
 
-static void* __fastcall Hook_PlayerListRespawn(void* playerList, void* retOut, void* playerSharedPtr, int targetDim, uint8_t keepAllData) {
+constexpr uintptr_t RVA_RESPAWN_CALL_1       = 0x0029679F; // e8 3c 99 00 00 -> 0x2a00e0
+constexpr uintptr_t RVA_RESPAWN_CALL_2       = 0x002967FD; // e8 de 98 00 00 -> 0x2a00e0
+constexpr uintptr_t RVA_RESPAWN_TELEPORT_CALL = 0x002A00E0 + 0x1051; // 0x002A1131 -> 0x00292060
+constexpr uintptr_t RVA_PLAYERCONN_TELEPORT  = 0x00292060;
+
+using FnPlayerConnTeleport = void(__fastcall*)(
+    void* playerConn,
+    double x,
+    double y,
+    double z,
+    float yRot,
+    float xRot,
+    uint64_t arg6,
+    uint64_t arg7
+);
+
+static FnPlayerConnTeleport g_origRespawnTeleport = nullptr;
+static thread_local int     g_respawnTargetDim    = 0;
+
+static void __fastcall Hook_RespawnTeleport(
+    void* playerConn,
+    double x,
+    double y,
+    double z,
+    float yRot,
+    float xRot,
+    uint64_t arg6,
+    uint64_t arg7
+) {
+    if (g_respawnTargetDim == 0) {
+        auto absd = [](double v) { return v < 0.0 ? -v : v; };
+        bool belowIsland = (y < 60.0);
+        bool nearCenterOffSpot = (absd(x - 2.5) <= 20.0 && absd(z - 2.5) <= 20.0) &&
+                                 (absd(x - 2.5) > 0.8 || absd(z - 2.5) > 0.8);
+        if (belowIsland || nearCenterOffSpot) {
+            char buf[192];
+            snprintf(buf, sizeof(buf),
+                     "[SkyblockBridge] Respawn teleport fix: (%.2f, %.2f, %.2f) -> (2.50, 65.00, 2.50)",
+                     x, y, z);
+            WriteLog(buf);
+            x = 2.5;
+            y = 65.0;
+            z = 2.5;
+        }
+    }
+    g_origRespawnTeleport(playerConn, x, y, z, yRot, xRot, arg6, arg7);
+}
+
+static bool PatchCallSite(uintptr_t callRva, const uint8_t expected[5], uint8_t* stub) {
+    uint8_t* callSite = reinterpret_cast<uint8_t*>(g_base + callRva);
+    if (std::memcmp(callSite, expected, 5) != 0) {
+        return false;
+    }
+
+    intptr_t rel = reinterpret_cast<intptr_t>(stub) -
+                   static_cast<intptr_t>(reinterpret_cast<uintptr_t>(callSite) + 5);
+    if (rel < INT32_MIN || rel > INT32_MAX) {
+        return false;
+    }
+
+    DWORD oldProt = 0;
+    if (!VirtualProtect(callSite, 5, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        return false;
+    }
+    int32_t rel32 = static_cast<int32_t>(rel);
+    std::memcpy(callSite + 1, &rel32, 4);
+    FlushInstructionCache(GetCurrentProcess(), callSite, 5);
+    VirtualProtect(callSite, 5, oldProt, &oldProt);
+    return true;
+}
+
+static void* __fastcall Hook_PlayerListRespawn(
+    void* playerList,
+    void* retOut,
+    void* playerSharedPtr,
+    int targetDim,
+    uint8_t keepAllData
+) {
+    int prevDim = g_respawnTargetDim;
+    g_respawnTargetDim = targetDim;
     void* ret = g_origRespawn(playerList, retOut, playerSharedPtr, targetDim, keepAllData);
+    g_respawnTargetDim = prevDim;
+
     if (ret) {
         uint8_t* player = *reinterpret_cast<uint8_t**>(ret);
         ForceIslandSpawnIfNeeded(player, "Respawn", targetDim == 0);
@@ -696,49 +823,39 @@ static void* __fastcall Hook_PlayerListRespawn(void* playerList, void* retOut, v
 }
 
 static bool PatchRespawn() {
-    uint8_t* fn = reinterpret_cast<uint8_t*>(g_base + RVA_PLAYERLIST_RESPAWN);
-    // Пролог: mov rax, rsp; mov [rax+20h], r9d; mov [rax+18h], r8 (11 байт)
-    const uint8_t expected[11] = {
-        0x48, 0x8B, 0xC4,
-        0x44, 0x89, 0x48, 0x20,
-        0x4C, 0x89, 0x40, 0x18
-    };
-    if (std::memcmp(fn, expected, sizeof(expected)) != 0) {
-        return false;
-    }
+    g_origRespawn         = reinterpret_cast<FnPlayerListRespawn>(g_base + RVA_PLAYERLIST_RESPAWN);
+    g_origRespawnTeleport = reinterpret_cast<FnPlayerConnTeleport>(g_base + RVA_PLAYERCONN_TELEPORT);
 
-    uint8_t* tramp = AllocNearBase(64);
-    if (!tramp) return false;
+    uint8_t* stubMem = AllocNearBase(64);
+    if (!stubMem) return false;
 
-    std::memcpy(tramp, fn, 11);
-    uintptr_t retAddr = reinterpret_cast<uintptr_t>(fn + 11);
-    tramp[11] = 0x48; tramp[12] = 0xB8;
-    std::memcpy(tramp + 13, &retAddr, 8);
-    tramp[21] = 0xFF; tramp[22] = 0xE0;
+    // stubMem[0..11] -> Hook_PlayerListRespawn
+    uintptr_t respawnHook = reinterpret_cast<uintptr_t>(&Hook_PlayerListRespawn);
+    stubMem[0] = 0x48; stubMem[1] = 0xB8;
+    std::memcpy(stubMem + 2, &respawnHook, 8);
+    stubMem[10] = 0xFF; stubMem[11] = 0xE0;
 
-    uintptr_t hookAddr = reinterpret_cast<uintptr_t>(&Hook_PlayerListRespawn);
-    tramp[32] = 0x48; tramp[33] = 0xB8;
-    std::memcpy(tramp + 34, &hookAddr, 8);
-    tramp[42] = 0xFF; tramp[43] = 0xE0;
+    // stubMem[16..27] -> Hook_RespawnTeleport
+    uintptr_t tpHook = reinterpret_cast<uintptr_t>(&Hook_RespawnTeleport);
+    stubMem[16] = 0x48; stubMem[17] = 0xB8;
+    std::memcpy(stubMem + 18, &tpHook, 8);
+    stubMem[26] = 0xFF; stubMem[27] = 0xE0;
 
-    intptr_t rel = reinterpret_cast<intptr_t>(tramp + 32) - static_cast<intptr_t>(reinterpret_cast<uintptr_t>(fn) + 5);
-    if (rel < INT32_MIN || rel > INT32_MAX) {
-        VirtualFree(tramp, 0, MEM_RELEASE);
-        return false;
-    }
+    const uint8_t exp1[5]  = { 0xE8, 0x3C, 0x99, 0x00, 0x00 };
+    const uint8_t exp2[5]  = { 0xE8, 0xDE, 0x98, 0x00, 0x00 };
+    const uint8_t expTp[5] = { 0xE8, 0x2A, 0x0F, 0xFF, 0xFF }; // call 0x00292060
 
-    g_origRespawn = reinterpret_cast<FnPlayerListRespawn>(tramp);
+    bool ok1  = PatchCallSite(RVA_RESPAWN_CALL_1, exp1, stubMem);
+    bool ok2  = PatchCallSite(RVA_RESPAWN_CALL_2, exp2, stubMem);
+    bool okTp = PatchCallSite(RVA_RESPAWN_TELEPORT_CALL, expTp, stubMem + 16);
 
-    DWORD oldProt = 0;
-    if (!VirtualProtect(fn, 11, PAGE_EXECUTE_READWRITE, &oldProt)) {
-        VirtualFree(tramp, 0, MEM_RELEASE);
-        return false;
-    }
-    fn[0] = 0xE9; // jmp rel32 -> tramp+32
-    int32_t rel32 = static_cast<int32_t>(rel);
-    std::memcpy(fn + 1, &rel32, 4);
-    std::memset(fn + 5, 0x90, 6);
-    FlushInstructionCache(GetCurrentProcess(), fn, 11);
-    VirtualProtect(fn, 11, oldProt, &oldProt);
-    return true;
+    char logBuf[128];
+    snprintf(logBuf, sizeof(logBuf),
+             "[SkyblockBridge] RespawnCall1=%d RespawnCall2=%d RespawnTp=%d",
+             ok1, ok2, okTp);
+    WriteLog(logBuf);
+
+    return (ok1 || ok2) && okTp;
 }
+
+
