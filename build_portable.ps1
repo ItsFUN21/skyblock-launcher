@@ -94,7 +94,7 @@ foreach ($f in $CopyFiles) {
     }
 }
 
-foreach ($d in @("ui", "template")) {
+foreach ($d in @("ui", "template", "bridge")) {
     $srcDir = Join-Path $Root $d
     if (Test-Path $srcDir) {
         Copy-Item $srcDir -Destination $AppDir -Recurse -Force

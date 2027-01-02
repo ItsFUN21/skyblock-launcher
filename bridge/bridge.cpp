@@ -383,8 +383,6 @@ static void __fastcall Hook_LoadOrJoin_Tick(void* self) {
             auto fn = reinterpret_cast<FnLoadFromDisk>(g_base + RVA_LOADORJOIN_LOADDISK);
             fn(self, &ws, 0);
 
-            // ВАЖНО: после ResetSaveData внутри LoadSaveFromDisk прописываем имя папки,
-            // чтобы игра перезаписывала SkyblockIsland\saveData.ms, а не создавала папку с датой!
             SetSaveUniqueName(g_autoLoadWorld);
         }
     }
@@ -418,6 +416,9 @@ static bool PatchVtableSlot(uintptr_t vtableRva, size_t slot, void* newFn, void*
 }
 
 static bool PatchSpawnCall();
+static bool PatchVoidFloor();
+static bool PatchVoidDamageY(double thresholdY);
+static bool PatchRespawn();
 
 static DWORD WINAPI BridgeInitThread(LPVOID) {
     g_base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
@@ -479,16 +480,19 @@ static DWORD WINAPI BridgeInitThread(LPVOID) {
     WriteLog(logBuf);
 
     if (joinMode || loadMode || g_autoExit) {
-        bool survOk = loadMode ? PatchLoadSaveToSurvival() : true;
-        bool ok0 = PatchVtableSlot(RVA_VTABLE_INTRO,       VTABLE_SLOT_TICK, (void*)&Hook_Intro_Tick,      (void**)&g_origIntroTick);
-        bool ok1 = PatchVtableSlot(RVA_VTABLE_SAVEMESSAGE, VTABLE_SLOT_TICK, (void*)&Hook_SaveMsg_Tick,    (void**)&g_origSaveMsgTick);
-        bool ok2 = PatchVtableSlot(RVA_VTABLE_MAINMENU,    VTABLE_SLOT_TICK, (void*)&Hook_MainMenu_Tick,   (void**)&g_origMainMenuTick);
-        bool ok3 = PatchVtableSlot(RVA_VTABLE_LOADORJOIN,  VTABLE_SLOT_TICK, (void*)&Hook_LoadOrJoin_Tick, (void**)&g_origLoadOrJoinTick);
-        bool ok4 = PatchVtableSlot(RVA_VTABLE_LOADMENU,    VTABLE_SLOT_TICK, (void*)&Hook_LoadMenu_Tick,   (void**)&g_origLoadMenuTick);
-        bool spawnOk = PatchSpawnCall();
+        bool survOk      = loadMode ? PatchLoadSaveToSurvival() : true;
+        bool ok0         = PatchVtableSlot(RVA_VTABLE_INTRO,       VTABLE_SLOT_TICK, (void*)&Hook_Intro_Tick,      (void**)&g_origIntroTick);
+        bool ok1         = PatchVtableSlot(RVA_VTABLE_SAVEMESSAGE, VTABLE_SLOT_TICK, (void*)&Hook_SaveMsg_Tick,    (void**)&g_origSaveMsgTick);
+        bool ok2         = PatchVtableSlot(RVA_VTABLE_MAINMENU,    VTABLE_SLOT_TICK, (void*)&Hook_MainMenu_Tick,   (void**)&g_origMainMenuTick);
+        bool ok3         = PatchVtableSlot(RVA_VTABLE_LOADORJOIN,  VTABLE_SLOT_TICK, (void*)&Hook_LoadOrJoin_Tick, (void**)&g_origLoadOrJoinTick);
+        bool ok4         = PatchVtableSlot(RVA_VTABLE_LOADMENU,    VTABLE_SLOT_TICK, (void*)&Hook_LoadMenu_Tick,   (void**)&g_origLoadMenuTick);
+        bool spawnOk     = PatchSpawnCall();
+        bool voidFloorOk = PatchVoidFloor();
+        bool voidDmgOk   = PatchVoidDamageY(-16.0);
+        bool respawnOk   = PatchRespawn();
         snprintf(logBuf, sizeof(logBuf),
-                 "[SkyblockBridge] SurvivalPatch=%d Hooks: Intro=%d SaveMsg=%d Main=%d LoadOrJoin=%d Load=%d",
-                 survOk, ok0, ok1, ok2, ok3, ok4);
+                 "[SkyblockBridge] SurvivalPatch=%d VoidFloor=%d VoidDmg=%d Spawn=%d Respawn=%d Hooks: Intro=%d SaveMsg=%d Main=%d LoadOrJoin=%d Load=%d",
+                 survOk, voidFloorOk, voidDmgOk, spawnOk, respawnOk, ok0, ok1, ok2, ok3, ok4);
         WriteLog(logBuf);
     }
     return 0;
@@ -503,12 +507,140 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
     return TRUE;
 }
 
-// --- Фикс спавна на Skyblock (принудительный спавн 2.5, 65.0, 2.5 если упал ниже острова) ---
+// --- Фикс спавна/респавна на Skyblock + настоящий воид ---
 constexpr uintptr_t RVA_PLACE_NEW_PLAYER_CALL_VAL = 0x29c9b0 + 0x259; // e8 42 1b 00 00 -> 0x29e750
 constexpr uintptr_t RVA_VALIDATE_SPAWN_POS        = 0x29e750;
+constexpr uintptr_t RVA_PLAYERLIST_RESPAWN        = 0x2a00e0;
 
-using FnValidateSpawnPos = void(__fastcall*)(void* playerList, void* playerSharedPtr);
-static FnValidateSpawnPos g_origValidateSpawnPos = nullptr;
+using FnValidateSpawnPos  = void(__fastcall*)(void* playerList, void* playerSharedPtr);
+using FnPlayerListRespawn = void*(__fastcall*)(void* playerList, void* retOut, void* playerSharedPtr, int targetDim, uint8_t keepAllData);
+
+static FnValidateSpawnPos  g_origValidateSpawnPos = nullptr;
+static FnPlayerListRespawn g_origRespawn            = nullptr;
+
+static uint8_t* AllocNearBase(size_t size) {
+    uintptr_t searchStart = (g_base > 0x40000000ULL) ? (g_base - 0x40000000ULL) : 0x10000ULL;
+    uintptr_t searchEnd   = g_base + 0x40000000ULL;
+    for (uintptr_t addr = searchStart; addr < searchEnd; addr += 0x10000ULL) {
+        uint8_t* mem = reinterpret_cast<uint8_t*>(
+            VirtualAlloc(reinterpret_cast<void*>(addr), size, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+        if (mem) return mem;
+    }
+    return nullptr;
+}
+
+static bool IsReadablePtr(const void* ptr, size_t len) {
+    MEMORY_BASIC_INFORMATION mbi = {};
+    if (VirtualQuery(ptr, &mbi, sizeof(mbi)) == 0) return false;
+    if (mbi.State != MEM_COMMIT) return false;
+    const DWORD readable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                           PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    if ((mbi.Protect & readable) == 0 || (mbi.Protect & PAGE_GUARD) != 0) return false;
+    uintptr_t start = reinterpret_cast<uintptr_t>(ptr);
+    uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+    return (start + len) <= regionEnd;
+}
+
+static void ForceIslandSpawnIfNeeded(uint8_t* player, const char* tag, bool forceCenter) {
+    if (!player) return;
+    int dim = *reinterpret_cast<int*>(player + 0x184);
+    if (dim != 0) return;
+
+    double* px = reinterpret_cast<double*>(player + 0x78);
+    double* py = reinterpret_cast<double*>(player + 0x80);
+    double* pz = reinterpret_cast<double*>(player + 0x88);
+
+    auto absd = [](double v) { return v < 0.0 ? -v : v; };
+    bool belowIsland = (*py < 60.0);
+    bool nearCenterOffSpot = forceCenter &&
+                             (absd(*px - 2.5) <= 20.0 && absd(*pz - 2.5) <= 20.0) &&
+                             (absd(*px - 2.5) > 0.8 || absd(*pz - 2.5) > 0.8);
+
+    if (!belowIsland && !nearCenterOffSpot) return;
+
+    const double oldX = *px, oldY = *py, oldZ = *pz;
+    const double targetX = 2.5, targetY = 65.0, targetZ = 2.5;
+
+    char buf[192];
+    snprintf(buf, sizeof(buf),
+             "[SkyblockBridge] %s fix: (%.2f, %.2f, %.2f) -> (%.2f, %.2f, %.2f)",
+             tag, oldX, oldY, oldZ, targetX, targetY, targetZ);
+    WriteLog(buf);
+
+    *px = targetX;
+    *py = targetY;
+    *pz = targetZ;
+
+    uintptr_t bbPtr = *reinterpret_cast<uintptr_t*>(player + 0xB8);
+    if (bbPtr > 0x10000ULL && bbPtr < 0x7FFFFFFFFFFFULL &&
+        IsReadablePtr(reinterpret_cast<const void*>(bbPtr), 6 * sizeof(double))) {
+        double* bb = reinterpret_cast<double*>(bbPtr);
+        double dx = targetX - oldX, dy = targetY - oldY, dz = targetZ - oldZ;
+        bool looksLikeBox = (bb[3] >= bb[0] && bb[4] >= bb[1] && bb[5] >= bb[2] &&
+                             (bb[3] - bb[0]) < 10.0 && (bb[5] - bb[2]) < 10.0);
+        if (looksLikeBox) {
+            bb[0] += dx; bb[1] += dy; bb[2] += dz;
+            bb[3] += dx; bb[4] += dy; bb[5] += dz;
+        } else {
+            bb[0] = targetX - 0.3; bb[1] = targetY;       bb[2] = targetZ - 0.3;
+            bb[3] = targetX + 0.3; bb[4] = targetY + 1.8; bb[5] = targetZ + 0.3;
+        }
+    }
+}
+
+// Убирает невидимый пол на Y = 0 в Level::getCubes (0x3AFA80 + 0x26F)
+static bool PatchVoidFloor() {
+    uint8_t* addr = reinterpret_cast<uint8_t*>(g_base + 0x3AFA80 + 0x26F);
+    const uint8_t origSig[6]    = { 0x0F, 0x89, 0xC8, 0x00, 0x00, 0x00 }; // jns +0xC8
+    const uint8_t patchedSig[6] = { 0xE9, 0xC9, 0x00, 0x00, 0x00, 0x90 }; // jmp +0xC9; nop
+
+    if (std::memcmp(addr, patchedSig, sizeof(patchedSig)) == 0) {
+        return true;
+    }
+    if (std::memcmp(addr, origSig, sizeof(origSig)) != 0) {
+        return false;
+    }
+
+    DWORD oldProt = 0;
+    if (!VirtualProtect(addr, sizeof(origSig), PAGE_EXECUTE_READWRITE, &oldProt)) {
+        return false;
+    }
+    std::memcpy(addr, patchedSig, sizeof(patchedSig));
+    FlushInstructionCache(GetCurrentProcess(), addr, sizeof(patchedSig));
+    VirtualProtect(addr, sizeof(origSig), oldProt, &oldProt);
+    return true;
+}
+
+// Перенаправляет порог урона воида в Entity::baseTick (0x3C73B0 + 0x4B8) с -64.0 на thresholdY
+static bool PatchVoidDamageY(double thresholdY) {
+    uint8_t* instr = reinterpret_cast<uint8_t*>(g_base + 0x3C73B0 + 0x4B8);
+    // f2 0f 10 05 08 ff 3a 00  ->  movsd xmm0, [rip + 0x3AFF08] (0x777778 = -64.0)
+    const uint8_t expected[8] = { 0xF2, 0x0F, 0x10, 0x05, 0x08, 0xFF, 0x3A, 0x00 };
+    if (std::memcmp(instr, expected, sizeof(expected)) != 0) {
+        return false;
+    }
+
+    uint8_t* dataMem = AllocNearBase(64);
+    if (!dataMem) return false;
+    std::memcpy(dataMem, &thresholdY, sizeof(double));
+
+    intptr_t rel = reinterpret_cast<intptr_t>(dataMem) - static_cast<intptr_t>(reinterpret_cast<uintptr_t>(instr) + 8);
+    if (rel < INT32_MIN || rel > INT32_MAX) {
+        VirtualFree(dataMem, 0, MEM_RELEASE);
+        return false;
+    }
+
+    DWORD oldProt = 0;
+    if (!VirtualProtect(instr + 4, 4, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        VirtualFree(dataMem, 0, MEM_RELEASE);
+        return false;
+    }
+    int32_t rel32 = static_cast<int32_t>(rel);
+    std::memcpy(instr + 4, &rel32, 4);
+    FlushInstructionCache(GetCurrentProcess(), instr, 8);
+    VirtualProtect(instr + 4, 4, oldProt, &oldProt);
+    return true;
+}
 
 static void __fastcall Hook_ValidatePlayerSpawnPosition(void* playerList, void* playerSharedPtr) {
     if (g_origValidateSpawnPos) {
@@ -516,33 +648,11 @@ static void __fastcall Hook_ValidatePlayerSpawnPosition(void* playerList, void* 
     }
     if (!playerSharedPtr) return;
     uint8_t* player = *reinterpret_cast<uint8_t**>(playerSharedPtr);
-    if (!player) return;
-
-    int dim = *reinterpret_cast<int*>(player + 0x184);
-    double* px = reinterpret_cast<double*>(player + 0x78);
-    double* py = reinterpret_cast<double*>(player + 0x80);
-    double* pz = reinterpret_cast<double*>(player + 0x88);
-
-    // В обычном мире (dim == 0), если игрок заспавнился ниже Y=60 — возвращаем на спавн острова
-    auto absd = [](double v) { return v < 0.0 ? -v : v; };
-    bool belowIsland = (*py < 60.0);
-    bool randomScatter = (absd(*px - 2.5) <= 20.0 && absd(*pz - 2.5) <= 20.0) &&
-                         (absd(*px - 2.5) > 1.5 || absd(*pz - 2.5) > 1.5);
-    if (dim == 0 && (belowIsland || randomScatter)) {
-        char buf[160];
-        snprintf(buf, sizeof(buf),
-                 "[SkyblockBridge] Spawn fix: (%.2f, %.2f, %.2f) -> (2.50, 65.00, 2.50)",
-                 *px, *py, *pz);
-        WriteLog(buf);
-        *px = 2.5;
-        *py = 65.0;
-        *pz = 2.5;
-    }
+    ForceIslandSpawnIfNeeded(player, "Spawn", false);
 }
 
 static bool PatchSpawnCall() {
     uint8_t* callSite = reinterpret_cast<uint8_t*>(g_base + RVA_PLACE_NEW_PLAYER_CALL_VAL);
-    // Проверяем, что это именно `call 0x29e750` (e8 42 1b 00 00)
     const uint8_t expected[5] = { 0xE8, 0x42, 0x1B, 0x00, 0x00 };
     if (std::memcmp(callSite, expected, sizeof(expected)) != 0) {
         return false;
@@ -550,20 +660,10 @@ static bool PatchSpawnCall() {
 
     g_origValidateSpawnPos = reinterpret_cast<FnValidateSpawnPos>(g_base + RVA_VALIDATE_SPAWN_POS);
 
-    // Так как DLL может грузиться дальше ±2 ГБ от exe, используем 12-байтный трамплин
-    // (mov rax, addr; jmp rax) рядом или в самом начале cave.
-    // Проще всего выделить память в пределах ±2 ГБ от g_base:
-    uintptr_t target = reinterpret_cast<uintptr_t>(&Hook_ValidatePlayerSpawnPosition);
-    uint8_t* stub = nullptr;
-    uintptr_t searchStart = (g_base > 0x40000000ULL) ? (g_base - 0x40000000ULL) : 0x10000ULL;
-    for (uintptr_t addr = searchStart; addr < g_base + 0x40000000ULL; addr += 0x10000ULL) {
-        stub = reinterpret_cast<uint8_t*>(
-            VirtualAlloc(reinterpret_cast<void*>(addr), 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
-        if (stub) break;
-    }
+    uint8_t* stub = AllocNearBase(64);
     if (!stub) return false;
 
-    // mov rax, Hook_ValidatePlayerSpawnPosition; jmp rax
+    uintptr_t target = reinterpret_cast<uintptr_t>(&Hook_ValidatePlayerSpawnPosition);
     stub[0] = 0x48; stub[1] = 0xB8;
     std::memcpy(stub + 2, &target, 8);
     stub[10] = 0xFF; stub[11] = 0xE0;
@@ -583,5 +683,62 @@ static bool PatchSpawnCall() {
     std::memcpy(callSite + 1, &rel32, 4);
     FlushInstructionCache(GetCurrentProcess(), callSite, 5);
     VirtualProtect(callSite, 5, oldProt, &oldProt);
+    return true;
+}
+
+static void* __fastcall Hook_PlayerListRespawn(void* playerList, void* retOut, void* playerSharedPtr, int targetDim, uint8_t keepAllData) {
+    void* ret = g_origRespawn(playerList, retOut, playerSharedPtr, targetDim, keepAllData);
+    if (ret) {
+        uint8_t* player = *reinterpret_cast<uint8_t**>(ret);
+        ForceIslandSpawnIfNeeded(player, "Respawn", targetDim == 0);
+    }
+    return ret;
+}
+
+static bool PatchRespawn() {
+    uint8_t* fn = reinterpret_cast<uint8_t*>(g_base + RVA_PLAYERLIST_RESPAWN);
+    // Пролог: mov rax, rsp; mov [rax+20h], r9d; mov [rax+18h], r8 (11 байт)
+    const uint8_t expected[11] = {
+        0x48, 0x8B, 0xC4,
+        0x44, 0x89, 0x48, 0x20,
+        0x4C, 0x89, 0x40, 0x18
+    };
+    if (std::memcmp(fn, expected, sizeof(expected)) != 0) {
+        return false;
+    }
+
+    uint8_t* tramp = AllocNearBase(64);
+    if (!tramp) return false;
+
+    std::memcpy(tramp, fn, 11);
+    uintptr_t retAddr = reinterpret_cast<uintptr_t>(fn + 11);
+    tramp[11] = 0x48; tramp[12] = 0xB8;
+    std::memcpy(tramp + 13, &retAddr, 8);
+    tramp[21] = 0xFF; tramp[22] = 0xE0;
+
+    uintptr_t hookAddr = reinterpret_cast<uintptr_t>(&Hook_PlayerListRespawn);
+    tramp[32] = 0x48; tramp[33] = 0xB8;
+    std::memcpy(tramp + 34, &hookAddr, 8);
+    tramp[42] = 0xFF; tramp[43] = 0xE0;
+
+    intptr_t rel = reinterpret_cast<intptr_t>(tramp + 32) - static_cast<intptr_t>(reinterpret_cast<uintptr_t>(fn) + 5);
+    if (rel < INT32_MIN || rel > INT32_MAX) {
+        VirtualFree(tramp, 0, MEM_RELEASE);
+        return false;
+    }
+
+    g_origRespawn = reinterpret_cast<FnPlayerListRespawn>(tramp);
+
+    DWORD oldProt = 0;
+    if (!VirtualProtect(fn, 11, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        VirtualFree(tramp, 0, MEM_RELEASE);
+        return false;
+    }
+    fn[0] = 0xE9; // jmp rel32 -> tramp+32
+    int32_t rel32 = static_cast<int32_t>(rel);
+    std::memcpy(fn + 1, &rel32, 4);
+    std::memset(fn + 5, 0x90, 6);
+    FlushInstructionCache(GetCurrentProcess(), fn, 11);
+    VirtualProtect(fn, 11, oldProt, &oldProt);
     return true;
 }
